@@ -4,6 +4,7 @@ native/SaltPlayer.Native/obj/
 native/dist/
 dist/
 build/
+.worktrees/
 __pycache__/
 *.py[cod]
 
