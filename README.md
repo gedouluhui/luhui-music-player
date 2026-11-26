@@ -25,9 +25,11 @@
 > 这是按椒盐音乐（Salt Player）的功能与交互**独立重写**的实现，
 > 不含椒盐音乐的任何代码或美术素材，与椒盐音乐官方无关。
 
+当前版本：**1.1.0**。
+
 ## 亮点
 
-- **原生外壳**：WinUI 3 / .NET 8，自绘标题栏、侧栏与播放条；不是套壳浏览器。
+- **原生外壳**：WinUI 3 / .NET 10 LTS，自绘标题栏、侧栏与播放条；不是套壳浏览器。
 - **本地音频服务**：Python 只监听 `127.0.0.1`，负责扫描建库、标签/封面/歌词、
   SQLite 与非原生引擎的播放控制。窗口与后端在同一台机器上，没有账号与云端。
 - **WASAPI 输出**：共享或独占；独占模式绕过系统混音器，可跟随源采样率做逐位直通，
@@ -102,7 +104,8 @@ PyQt5 + QtWebEngine 的旧外壳仍保留，方便在 Chromium 87 内核下调�
 ├─ settings.json        外观/播放/音频设备等设置
 ├─ server.port          当前后端监听的端口
 ├─ logs/                原生与后端轮转日志
-└─ backups/             SQLite 在线备份
+├─ backups/             SQLite 在线备份
+└─ updates/             已验证的更新包与回滚副本
 ```
 
 目录名沿用旧标识 `SaltPlayerPro`，**升级不会迁移或清空已有曲库**。
@@ -110,6 +113,7 @@ PyQt5 + QtWebEngine 的旧外壳仍保留，方便在 Chromium 87 内核下调�
 
 设置 `SALTPLAYER_DATA` 可把数据根换到别处（测试与多实例隔离用）；
 `SALTPLAYER_BACKEND_DIR`、`SALTPLAYER_PYTHON` 可覆盖后端目录与解释器路径。
+原生壳接外部后端时设置 `SALTPLAYER_NATIVE_API=http://127.0.0.1:<port>`，并用 `SALTPLAYER_NATIVE_TOKEN`（或 `SALTPLAYER_API_TOKEN`）提供该后端的令牌；不会静默使用无令牌连接。
 
 ## 结构
 

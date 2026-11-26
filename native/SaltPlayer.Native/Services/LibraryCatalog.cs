@@ -67,6 +67,18 @@ public sealed class LibraryCatalog
     public Task SearchAsync(string query, string order = "default", bool descending = false) =>
         LoadFirstPageAsync(query, order, descending);
 
+    public void ReleasePages()
+    {
+        // Invalidate any in-flight response before dropping references. Returning to
+        // the view always starts from page one instead of keeping the whole library alive.
+        ++_generation;
+        Items.Clear();
+        Total = 0;
+        NextCursor = null;
+        Truncated = false;
+        IsLoading = false;
+    }
+
     private async Task LoadPageAsync(int generation, string? cursor)
     {
         if (IsLoading || generation != _generation) return;

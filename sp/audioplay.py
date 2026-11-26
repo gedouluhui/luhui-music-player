@@ -409,6 +409,7 @@ class NativeEngine:
         # 环形：deque[ (np.float32 (frames,ch)) ]，读线程塞、设备回调取
         self._chunks: collections.deque = collections.deque()
         self._frames_avail = 0
+        self._preprocessed_avail = 0
         self._cond = threading.Condition(self._lock)
         self._max_frames = 96000 * 2 * 2     # ~2s @96k 立体声的背压上限
         # 灌数闸门（_callback 里那段）：seek/起播后环形先是空的，而设备流已经在跑。
@@ -418,6 +419,7 @@ class NativeEngine:
         self._prime_until = 0.0
         # 时钟
         self._rate = 44100
+        self._shared_rate = 44100
         self._ch = 2
         self._base_pos = 0.0                 # 起播/seek 的绝对秒数
         self._consumed = 0                   # 起播后已送进设备的帧数（暂停时不涨）
@@ -535,6 +537,7 @@ class NativeEngine:
         self._fade_in_sec = 0.0
         self._internal_fade_used = False
         self._strict_bit_perfect = False
+        self._crossfade_sec = 0.0
 
     # -------------------------------------------------------------- 能力探测
     @staticmethod
@@ -1130,26 +1133,53 @@ class NativeEngine:
                 self._ex_released = reason
 
     def _fallback_to_shared(self, why: str) -> None:
-        """独占中途用不了了：先放手（把声卡还给系统），再开共享，并把两句话都带进 note。
-        顺序要紧——独占不放，共享开出来也是静音；而且放着独占不撤就是「整机没声」。"""
+        """独占中途用不了了：先放手，再按**共享档自己的率与端点**恢复输出。"""
         _trace("fallback-shared", why=why[:200], gen=self._gen)
         with self._lock:
-            rate, ch, idx, ended = self._rate, self._ch, self._device_index, self._ended
+            rate = int(self._rate)
+            shared_rate = int(self._shared_rate or rate)
+            ch = int(self._ch)
+            shared_idx = self._shared_device_index
+            ended = self._ended
+            path = self._path
+            duration = self._duration
+            speed = self._speed
+            source_bits, source_rate, source_ch = self._source_bits, self._source_rate, self._source_ch
+            strict = self._strict_bit_perfect
+            crossfade = self._crossfade_sec
         self._close_exclusive(why)
         with self._ex_lock:
-            # 泵马上自己退出（调用方在 fallback 之后直接 return），这里只是把登记清掉，
-            # 免得下一次 stop() 去 join 一根已经在收尾的线程、还误以为「没等到 ⇒ 不敢关流」。
             self._ex_stop = None
             self._ex_pump = None
         if ended:
-            # 曲子里外都完了，没必要再为它开一条流；下一次 play 会按设置重新协商
             with self._lock:
                 self._mode = "shared"
                 self._native_note = why
             return
+        if shared_rate != rate:
+            if not path:
+                with self._lock:
+                    self._mode = "shared"
+                    self._native_note = why + "；没有可恢复的曲目路径"
+                return
+            # 旧解码线程按独占率出数，不能直接喂给共享混音率；从当前源位置按共享率重启。
+            pos = self.position()
+            self.stop()
+            result = self.play(
+                path, pos=pos, duration=duration, rate=shared_rate, ch=ch,
+                device_index=self._device_index, exclusive=False, speed=speed,
+                shared_device_index=shared_idx, source_bits=source_bits,
+                source_rate=source_rate, source_ch=source_ch,
+                strict_bit_perfect=strict, crossfade_sec=crossfade,
+                use_prefetch=False,
+            )
+            if result.get("ok") is not False:
+                with self._lock:
+                    self._native_note = "%s；已回落共享输出（float32 全链路，仍经系统混音器）" % why
+            return
         with self._dev_lock:
             try:
-                self._open_stream(rate, ch, idx)
+                self._open_stream(shared_rate, ch, shared_idx)
             except Exception as e:
                 with self._lock:
                     self._mode = "shared"
@@ -1157,6 +1187,9 @@ class NativeEngine:
                 return
         with self._lock:
             self._mode = "shared"
+            self._rate = shared_rate
+            self._lim_on = True
+            self._lim = None
             self._native_note = "%s；已回落共享输出（float32 全链路，仍经系统混音器）" % why
 
     # 暂停超过这个秒数就**放手**：独占期间系统其他声音是哑的，用户暂停了还占着声卡
@@ -1430,6 +1463,14 @@ class NativeEngine:
         已经在手上，写晚了这一拍就空了。last/wave 都缺失或已是 0 ⇒ 投静音占住节拍——
         「没有淡出可写」不等于「这一拍可以不写」，独占空一拍就是一次真 glitch。
         """
+        with self._lock:
+            strict = self._strict_bit_perfect
+        if strict:
+            # 严格逐位不伪造淡出样本；设备周期仍须填满，生成静音同样使逐位声明失效。
+            with self._lock:
+                self._internal_fade_used = True
+            st.write_silence()
+            return
         wf = st.wf
         bits = int(wf.wValidBitsPerSample)
         container = int(wf.Format.wBitsPerSample)
@@ -1492,7 +1533,10 @@ class NativeEngine:
             # 的那个「1 次」几乎全是它）。
             if not self._eof:
                 self._underruns += 1
-        out[:filled] = self._process_block(out[:filled])
+        already = min(filled, self._preprocessed_avail)
+        self._preprocessed_avail -= already
+        if already < filled:
+            out[already:filled] = self._process_block(out[already:filled])
         self._push_spec(out[:filled])
         self._consumed += filled
         return out, filled, ("data" if filled == frames else "partial")
@@ -1860,7 +1904,7 @@ class NativeEngine:
     def prepare_next(self, path: str, *, seconds: float = 1.0, rate: int = 44100,
                      ch: int = 2, speed: float = 1.0) -> Dict[str, Any]:
         """预解码下一首头部，只进内存，不开设备。gapless/crossfade 共用。"""
-        seconds = max(0.05, min(2.0, float(seconds)))
+        seconds = max(0.05, min(20.0, float(seconds)))
         raw = self._decode(path, ss=0.0, seconds=seconds, rate=int(rate),
                            ch=int(ch), speed=float(speed))
         pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, int(ch)).astype(np.float32, copy=True)
@@ -1918,6 +1962,7 @@ class NativeEngine:
         prefill = None
         reader_ss = float(pos)
         crossfilled = 0
+        old_cross = None
         if use_prefetch and abs(float(pos)) < 0.01 and abs(float(speed or 1.0) - 1.0) < 1e-6:
             with self._lock:
                 if (self._prefetch_path == path and self._prefetch_pcm is not None
@@ -1934,13 +1979,10 @@ class NativeEngine:
                     old = np.zeros((n, ch), dtype=np.float32)
                     with self._lock:
                         got = self._take_into(old, n)
-                    if got > 0:
-                        ramp = np.linspace(0.0, 1.0, got, dtype=np.float32)[:, None]
-                        prefill = prefill.copy()
-                        next_head = prefill[:got].copy()
-                        prefill[:got] = old[:got] * np.cos(ramp * np.float32(np.pi / 2))
-                        prefill[:got] += next_head * np.sin(ramp * np.float32(np.pi / 2))
-                        crossfilled = got
+                        if got > 0:
+                            # 旧尾段仍按旧曲的增益/EQ/限幅器处理，不能继承新曲参数。
+                            old_cross = self._process_block(old[:got])
+                            crossfilled = got
                 reader_ss = float(pos) + len(prefill) / max(1, int(ex_rate))
         # 协商在前、停流在后，是这一段的要点：协商不碰设备（见 _negotiate_exclusive），
         # 所以「这一首能不能接着用手里那条流」必须在放掉它之前回答。判据逐项比施工图
@@ -1971,13 +2013,13 @@ class NativeEngine:
             # bit-perfect 判定都读它，留旧值会让「44100 起播、设备开在 96000」那一档
             # 的进度条按错的分母走。
             self._path, self._rate, self._ch = path, ex_rate, ch
+            self._shared_rate = int(decode_rate)
+            self._crossfade_sec = max(0.0, min(20.0, float(crossfade_sec or 0.0)))
             self._duration = duration
             self._base_pos = float(pos)
             self._consumed = 0
             self._chunks.clear(); self._frames_avail = 0
-            if prefill is not None:
-                self._chunks.append(prefill)
-                self._frames_avail = int(len(prefill))
+            self._preprocessed_avail = 0
             self._stop_evt.clear(); self._ended = False
             self._paused = False
             self._eof = False
@@ -2038,6 +2080,19 @@ class NativeEngine:
             # 限幅器只在共享档开：独占档若也走它，bit-perfect 那句就成了假话。
             self._lim_on = (self._mode == "shared")
             self._lim = None          # 新一段从「没压过」起算，不把上一首的 GR 带进来
+            if prefill is not None:
+                if crossfilled > 0 and old_cross is not None:
+                    # 新头部按新曲参数处理，再与旧尾段等功率混合；整段标记为已处理，
+                    # _pull_locked 不会把旧曲再送进新 EQ/限幅器一次。
+                    prefill = self._process_block(prefill)
+                    ramp = np.linspace(0.0, 1.0, crossfilled, dtype=np.float32)[:, None]
+                    prefill[:crossfilled] = (
+                        old_cross * np.cos(ramp * np.float32(np.pi / 2))
+                        + prefill[:crossfilled] * np.sin(ramp * np.float32(np.pi / 2)))
+                    self._preprocessed_avail = int(len(prefill))
+                    self._internal_fade_used = True
+                self._chunks.append(prefill)
+                self._frames_avail = int(len(prefill))
             self._native_note = note
             # 闸门与「清环形」同一个锁块：分开挂就是 gate.1.txt 量到的那 4 拍/43ms。
             prime_frames = self._arm_priming()
@@ -2196,6 +2251,7 @@ class NativeEngine:
             self._base_pos = float(pos)
             self._consumed = 0
             self._chunks.clear(); self._frames_avail = 0
+            self._preprocessed_avail = 0
             # seek 到新位置：交叉馈电的延时线/低通状态也一起清，别把旧位置的尾巴叠过来。
             self._cf_zi = None; self._cf_hist = None
             # 限幅器的前视/释放状态属于「上一段」：不清的话，seek 后的第一块会拿旧
@@ -2303,6 +2359,7 @@ class NativeEngine:
             self._close_exclusive("播放已停止，独占设备已释放")
         with self._lock:
             self._chunks.clear(); self._frames_avail = 0
+            self._preprocessed_avail = 0
             st = self._stream
         if st is not None:
             # 关流 + 销毁实例也要回 pa-ctrl 线程：Pa_CloseStream / Pa_Terminate 同属那段
@@ -2411,7 +2468,9 @@ class NativeEngine:
         elif sr and dr and sr != dr:
             reasons.append("源 %d Hz → 设备 %d Hz（重采样）" % (sr, dr))
         dch = src("ch", self._ch)
-        if sc and dch and sc != dch:
+        if sc <= 0:
+            reasons.append("源声道数没量到 ⇒ 无法确认没有下混或声道重排")
+        elif dch and sc != dch:
             reasons.append("源 %d 声道 → 输出 %d 声道（下混，不是源数据了）" % (sc, dch))
         return (not reasons), reasons
 

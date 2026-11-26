@@ -57,7 +57,9 @@ dotnet build native\SaltPlayer.Native\SaltPlayer.Native.csproj -c Release -p:Pla
 
 Output: `native\SaltPlayer.Native\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\LuHuiMusic.exe`.
 The shell finds `salt_player.py` next to the project and launches it with the system Python;
-set `SALTPLAYER_PYTHON` if Python isn't on PATH.
+set `SALTPLAYER_PYTHON` if Python isn't on PATH. To attach the native shell to an external backend,
+set `SALTPLAYER_NATIVE_API=http://127.0.0.1:<port>` and provide its token through
+`SALTPLAYER_NATIVE_TOKEN` (or `SALTPLAYER_API_TOKEN`); tokenless external attachment is rejected.
 
 Browser / dev mode (no build step, edit `web/` and refresh):
 
@@ -68,7 +70,7 @@ python salt_player.py --server
 ## Data location
 
 `%LOCALAPPDATA%\SaltPlayerPro\` — `library.sqlite3`, `settings.json`, `server.port`, rotating `logs/`,
-and SQLite `backups/`. The folder name predates the rename on purpose: upgrading never wipes your library.
+SQLite `backups/`, and verified `updates/`. The folder name predates the rename on purpose: upgrading never wipes your library.
 Set `SALTPLAYER_DATA` to relocate the whole data root.
 
 ## Known limits

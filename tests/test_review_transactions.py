@@ -307,6 +307,50 @@ class TestPurgeTransactions(_DatabaseCase):
         self.assertEqual(snapshot(self.connection), {table: [] for table in TABLES})
 
 
+class TestPlaylistTransactions(_DatabaseCase):
+    def setUp(self):
+        super().setUp()
+        self.seed(0, alive_count=2)
+        self.pid = int(db.query_one("SELECT id FROM playlists WHERE name = 'fixture'")["id"])
+
+    def test_delete_failure_rolls_back_item_deletion(self):
+        before = snapshot(self.connection)
+        self.connection.execute(
+            "CREATE TRIGGER fail_playlist_delete BEFORE DELETE ON playlists "
+            "BEGIN SELECT RAISE(ABORT, 'injected playlist delete failure'); END")
+        self.connection.commit()
+
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "injected playlist delete failure"):
+            db.delete_playlist(self.pid)
+
+        self.assertEqual(snapshot(self.connection), before)
+        self.assertEqual(snapshot(self.observer), before)
+        self.assertIsNotNone(db.query_one("SELECT id FROM playlists WHERE id = ?", (self.pid,)))
+        self.assertFalse(self.connection.in_transaction)
+
+    def test_restore_failure_rolls_back_playlist_and_all_items(self):
+        db.delete_playlist(self.pid)
+        before = snapshot(self.connection)
+        failing_id = self.ids[1]
+        self.connection.execute(
+            "CREATE TRIGGER fail_playlist_restore BEFORE INSERT ON playlist_items "
+            f"WHEN NEW.track_id = {failing_id} "
+            "BEGIN SELECT RAISE(ABORT, 'injected playlist restore failure'); END")
+        self.connection.commit()
+        generation = db.write_gen()
+        snap = {"id": self.pid, "name": "fixture", "track_ids": self.ids}
+
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "injected playlist restore failure"):
+            db.restore_playlist(snap)
+
+        self.assertEqual(snapshot(self.connection), before)
+        self.assertEqual(snapshot(self.observer), before)
+        self.assertIsNone(db.query_one("SELECT id FROM playlists WHERE id = ?", (self.pid,)))
+        self.assertEqual(db.query_one("SELECT COUNT(*) AS n FROM playlist_items")["n"], 0)
+        self.assertEqual(db.write_gen(), generation)
+        self.assertFalse(self.connection.in_transaction)
+
+
 class TestScanAsyncLocks(_DatabaseCase):
     def setUp(self):
         super().setUp()

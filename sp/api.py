@@ -294,18 +294,29 @@ def _track_cursor_fingerprint(q: Dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def _track_cursor(offset: int, fingerprint: str) -> str:
-    raw = json.dumps({"o": int(offset), "f": fingerprint}, separators=(",", ":")).encode("ascii")
+class _CursorError(ValueError):
+    pass
+
+
+class _CursorStale(_CursorError):
+    pass
+
+
+def _track_cursor(offset: int, fingerprint: str, generation: int, seed: int) -> str:
+    raw = json.dumps({"o": int(offset), "f": fingerprint, "g": int(generation), "s": int(seed)},
+                     separators=(",", ":")).encode("ascii")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _track_page(q: Dict[str, Any]) -> Tuple[int, int, bool, str]:
+def _track_page(q: Dict[str, Any]) -> Tuple[int, int, bool, str, int, int]:
     try:
         requested = int(q.get("limit") or TRACK_PAGE_DEFAULT)
     except (TypeError, ValueError):
         requested = TRACK_PAGE_DEFAULT
     limit = max(1, min(requested, TRACK_PAGE_CAP))
     fingerprint = _track_cursor_fingerprint(q)
+    generation = db.write_gen()
+    seed = secrets.randbits(31) if q.get("order") == "random" else 0
     try:
         offset = int(q.get("offset") or 0)
     except (TypeError, ValueError):
@@ -315,17 +326,35 @@ def _track_page(q: Dict[str, Any]) -> Tuple[int, int, bool, str]:
         try:
             pad = "=" * (-len(token) % 4)
             data = json.loads(base64.urlsafe_b64decode(token + pad))
-            if data.get("f") == fingerprint:
-                offset = max(0, int(data.get("o") or 0))
-        except Exception:
-            offset = 0
-    return limit, max(0, offset), requested > TRACK_PAGE_CAP, fingerprint
+            if not isinstance(data, dict):
+                raise ValueError("cursor payload")
+            if data.get("f") != fingerprint or int(data.get("g", -1)) != generation:
+                raise _CursorStale()
+            offset = max(0, int(data.get("o") or 0))
+            seed = int(data.get("s") or 0)
+            if not 0 <= seed < (1 << 31):
+                raise ValueError("cursor seed")
+        except _CursorStale:
+            raise
+        except Exception as exc:
+            raise _CursorError("invalid_cursor") from exc
+    return limit, max(0, offset), requested > TRACK_PAGE_CAP, fingerprint, generation, seed
 
 
-# 列表默认排序：索引 idx_tracks_default_order 是 (missing, playable, artist, album,
-# disc_no, track_no)，所以这里去掉尾部 ", id"，让 ORDER BY 的列正好被索引覆盖，
-# SQLite 就不必再建 TEMP B-TREE 排序（深分页 0.5s → 见 tools/scale_after.log）。
-DEFAULT_ORDER_LIST = "artist, album, disc_no, track_no"
+# 默认排序必须带唯一键 id 才能稳定翻页。SQLite 索引末项隐含 rowid，因此尾部 id
+# 仍可沿用 idx_tracks_default_order 的前缀，不必为了稳定性牺牲索引覆盖。
+DEFAULT_ORDER_LIST = "artist, album, disc_no, track_no, id"
+
+
+def _order_direction(sql_order: str, direction: str) -> str:
+    parts = [part.strip() for part in sql_order.split(",")]
+    if direction == "desc":
+        return ", ".join(part if part.upper().endswith(" DESC") else part + " DESC"
+                         for part in parts)
+    if direction == "asc":
+        return ", ".join(re.sub(r"\s+DESC$", "", part, flags=re.IGNORECASE)
+                         for part in parts)
+    return sql_order
 
 # 聚合视图缓存：albums / artists / genres / folders 四个页面每次进来都要把整张 tracks
 # 重跑一遍 GROUP BY。20k 首夹具上实测（tools/scale_after.log）分别是 44 / 34 / 21 / 48 ms，
@@ -408,16 +437,16 @@ def _where_from_args(args: Dict[str, Any]) -> Tuple[List[str], List[Any]]:
 
 
 _ORDER_MAP = {
-    "default": "artist, album, disc_no, track_no, id",
-    "title": "title COLLATE NOCASE",
-    "artist": "artist COLLATE NOCASE, album",
-    "album": "album COLLATE NOCASE, disc_no, track_no",
-    "added": "added_at DESC",
-    "played": "mtime DESC",
-    "duration": "duration DESC",
-    "year": "year DESC, album",
-    "size": "size DESC",
-    "bitrate": "bitrate DESC",
+    "default": DEFAULT_ORDER_LIST,
+    "title": "title COLLATE NOCASE, id",
+    "artist": "artist COLLATE NOCASE, album, id",
+    "album": "album COLLATE NOCASE, disc_no, track_no, id",
+    "added": "added_at DESC, id DESC",
+    "played": "mtime DESC, id DESC",
+    "duration": "duration DESC, id DESC",
+    "year": "year DESC, album, id DESC",
+    "size": "size DESC, id DESC",
+    "bitrate": "bitrate DESC, id DESC",
 }
 
 # A–Z 目录用：首字母分组的规范顺序（I/U/V 没有汉字取它们，# 兜底数字/符号/生僻字）。
@@ -650,6 +679,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._static(path)
         except BrokenPipeError:
             pass
+        except _CursorStale:
+            return self._json({"ok": False, "error": "cursor_stale"}, 409)
+        except _CursorError:
+            return self._json({"ok": False, "error": "invalid_cursor"}, 400)
         except Exception:
             # 详情只进本地 stderr 日志；响应里不回异常文本（可能带绝对路径/内部状态）。
             import traceback
@@ -676,7 +709,9 @@ class Handler(BaseHTTPRequestHandler):
                                "running": app_mod.rtss_running(),
                                "gpu": any(f in flags for f in app_mod.GPU_CHROMIUM_FLAGS)})
         if path == "/api/tracks":
-            return self._json(self._tracks(q))
+            with db.read_snapshot():
+                result = self._tracks(q)
+            return self._json(result)
         if path == "/api/index":
             return self._json(self._index(q))
         if path == "/api/albums":
@@ -696,14 +731,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/playlists":
             return self._json({"ok": True, "items": db.list_playlists()})
         if path == "/api/favorites":
-            limit, offset, truncated, fingerprint = _track_page(q)
-            rows = db.favorite_rows(limit, offset, db.list_cols())
-            cnt = db.query_one("SELECT COUNT(*) AS n FROM favorites")
-            total = int(cnt["n"]) if cnt else 0
-            next_cursor = (_track_cursor(offset + len(rows), fingerprint)
-                           if offset + len(rows) < total else None)
-            return self._json({"ok": True, "items": rows, "total": total,
-                               "next_cursor": next_cursor, "truncated": truncated})
+            with db.read_snapshot():
+                limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+                rows = db.favorite_rows(limit, offset, db.list_cols())
+                total = db.favorite_count()
+                next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
+                               if offset + len(rows) < total else None)
+                result = {"ok": True, "items": rows, "total": total,
+                          "next_cursor": next_cursor, "truncated": truncated}
+            return self._json(result)
         if path == "/api/history":
             n = int(q.get("limit") or 60)
             return self._json({"ok": True, "items": db.recent_rows(n, db.list_cols())})
@@ -711,13 +747,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, **self._queue()})
         if path.startswith("/api/playlist/"):
             pid = int(re.findall(r"\d+", path)[-1])
-            limit, offset, truncated, fingerprint = _track_page(q)
-            rows = db.playlist_tracks(pid, limit, offset, db.list_cols("t."))
-            total = db.playlist_count(pid)
-            next_cursor = (_track_cursor(offset + len(rows), fingerprint)
-                           if offset + len(rows) < total else None)
-            return self._json({"ok": True, "items": rows, "total": total,
-                               "next_cursor": next_cursor, "truncated": truncated})
+            with db.read_snapshot():
+                limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+                rows = db.playlist_tracks(pid, limit, offset, db.list_cols("t."))
+                total = db.playlist_count(pid)
+                next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
+                               if offset + len(rows) < total else None)
+                result = {"ok": True, "items": rows, "total": total,
+                          "next_cursor": next_cursor, "truncated": truncated}
+            return self._json(result)
         if path.startswith("/api/track/"):
             tid = int(re.findall(r"\d+", path)[-1])
             t = db.get_track(tid)
@@ -795,8 +833,28 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 staged = update.stage_update(str(body.get("path") or ""),
                     str(body.get("sha256") or ""),
-                    allow_unsigned=bool(body.get("allow_unsigned", False)))
+                    allow_unsigned=bool(body.get("allow_unsigned", False)),
+                    publisher_thumbprint=(str(body["publisher_thumbprint"])
+                                          if body.get("publisher_thumbprint") else None),
+                    manifest=body.get("manifest") if isinstance(body.get("manifest"), dict) else None)
                 return self._json({"ok": True, "path": str(staged)})
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+        if path == "/api/update/apply":
+            try:
+                allowed = os.environ.get("SALTPLAYER_INSTALL_DIR") or ""
+                requested = Path(str(body.get("install_dir") or "")).resolve()
+                if not allowed or os.path.normcase(str(requested)) != os.path.normcase(str(Path(allowed).resolve())):
+                    return self._json({"ok": False, "error": "install directory is not authorized"}, 403)
+                staged = Path(str(body.get("path") or "")).resolve()
+                staged.relative_to((data_root() / "updates").resolve())
+                result = update.apply_portable_update(
+                    staged, requested, str(body.get("sha256") or ""),
+                    allow_unsigned=bool(body.get("allow_unsigned", False)),
+                    publisher_thumbprint=(str(body["publisher_thumbprint"])
+                                          if body.get("publisher_thumbprint") else None),
+                    manifest=body.get("manifest") if isinstance(body.get("manifest"), dict) else None)
+                return self._json(result, 200 if result.get("ok") else 400)
             except Exception as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
         if path == "/api/library/pick":
@@ -978,19 +1036,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._tracks_az(q, w, v)
         order = q.get("order") or "default"
         full = _truthy(q.get("full"))
+        limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
         if order == "random":
-            sql_order = "RANDOM()"
+            # 种子随游标传递；同一轮翻页的随机序列必须可重复。
+            sql_order = f"((id * 2654435761 + {seed}) % 1000000007), id"
         elif order == "default" and not full:
-            # 列表投影（没有 path/embedded_lyrics）时把默认排序换成索引覆盖的那条，
-            # 深分页就不必把 20k 行大字段整个排一遍。取单条/要完整行时仍用原排序。
             sql_order = DEFAULT_ORDER_LIST
         else:
             sql_order = _ORDER_MAP.get(order, _ORDER_MAP["default"])
-        if (q.get("dir", "asc").lower() == "desc"
-                and sql_order not in (DEFAULT_ORDER_LIST, _ORDER_MAP["default"])
-                and not sql_order.upper().endswith(" DESC")):
-            sql_order += " DESC"
-        limit, offset, truncated, fingerprint = _track_page(q)
+        sql_order = _order_direction(sql_order, q.get("dir", "").lower())
         cols = db.TRACK_COLUMNS if full else db.list_cols()
         rows = db.filter_tracks(w, v, limit, offset, sql_order, cols)
         if _truthy(q.get("with_cover")):
@@ -999,7 +1053,7 @@ class Handler(BaseHTTPRequestHandler):
             for r in rows:
                 r["art_url"] = f"/api/cover?track_id={r['id']}&size=thumb"
         total = db.track_count(w, v)
-        next_cursor = (_track_cursor(offset + len(rows), fingerprint)
+        next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
                        if offset + len(rows) < total else None)
         return {"ok": True, "items": rows, "total": total,
                 "next_cursor": next_cursor, "truncated": truncated}
@@ -1019,14 +1073,14 @@ class Handler(BaseHTTPRequestHandler):
         if letter:
             blk = next((b for b in m["blocks"] if b["letter"] == letter), None)
             ids = ids[blk["offset"]:blk["offset"] + blk["count"]] if blk else []
-        limit, offset, truncated, fingerprint = _track_page(q)
+        limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
         page = ids[offset:offset + limit]
         cols = db.TRACK_COLUMNS if _truthy(q.get("full")) else db.list_cols()
         rows = db.tracks_by_ids(page, cols)
         if _truthy(q.get("with_cover")):
             for r in rows:
                 r["art_url"] = f"/api/cover?track_id={r['id']}&size=thumb"
-        next_cursor = (_track_cursor(offset + len(rows), fingerprint)
+        next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
                        if offset + len(rows) < len(ids) else None)
         return {"ok": True, "items": rows, "total": len(ids),
                 "next_cursor": next_cursor, "truncated": truncated}
@@ -1276,11 +1330,26 @@ class Handler(BaseHTTPRequestHandler):
         # 实测 300 首从 551,744 B 降到约 178 B/行（约 53 KB）。
         items = [t for t in self._by_ids([int(x) for x in data.get("items", []) if str(x).isdigit()],
                                          db.list_cols())]
-        return {"queue": items, "index": data.get("index", 0), "context": data.get("context", ""),
-                "track_id": data.get("track"), "position": data.get("position", 0)}
+        alive_ids = [int(t["id"]) for t in items]
+        try:
+            current_id = int(data.get("track"))
+        except (TypeError, ValueError):
+            current_id = None
+        if current_id in alive_ids:
+            # 文件可能在保存后被删掉：按身份重定位，不能沿用过滤前的位置。
+            index = alive_ids.index(current_id)
+        else:
+            try:
+                index = int(data.get("index", 0) or 0)
+            except (TypeError, ValueError):
+                index = 0
+            index = min(max(index, 0), max(0, len(items) - 1))
+        return {"queue": items, "index": index, "context": data.get("context", ""),
+                "track_id": current_id, "position": data.get("position", 0)}
 
     def _save_queue(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        ids = [int(x) for x in body.get("items", []) if str(x).isdigit()][:5000]
+        # 队列是用户数据，不设静默截断；请求体已有 4 MiB 上限兜底。
+        ids = [int(x) for x in body.get("items", []) if str(x).isdigit()]
         db.set_meta("queue", {
             "items": ids,
             "index": int(body.get("index", 0) or 0),
@@ -1604,7 +1673,9 @@ class Handler(BaseHTTPRequestHandler):
             of = self._native_out_format()
             crossfade = max(0.0, min(20.0, float(s.get("crossfade_sec") or 0.0)))
             seconds = max(0.75, crossfade + 0.25) if crossfade > 0 else 0.75
-            return eng.prepare_next(track["path"], seconds=seconds, rate=of["rate"],
+            current = eng.state() or {}
+            rate = int(current.get("rate") or of["rate"]) if current.get("mode") == "exclusive" else of["rate"]
+            return eng.prepare_next(track["path"], seconds=seconds, rate=rate,
                                     ch=of["ch"], speed=playback.clamp_rate(s.get("rate")))
         if action == "play":
             tid = int(body.get("track_id") or 0)

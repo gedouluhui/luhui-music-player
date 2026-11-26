@@ -810,14 +810,16 @@ public sealed partial class MainWindow : Window
                 await ShotAsync("02b-songs-az.png");
                 Trace($"audit az-active={_azActive?.Letter ?? "-"} rail={AzRailHost.Visibility}");
                 var jump = _azLetters.LastOrDefault(l => l.Count > 0 && l.Letter is "Z" or "W" or "S" or "J")
-                           ?? _azLetters.LastOrDefault(l => l.Count > 0);
+                           ?? _azLetters.FirstOrDefault(l => l.Count > 0);
                 if (jump is not null)
                 {
-                    SetAzActive(jump);
+                    await LoadAzLetterAsync(jump);
+                    RefreshTracks();
                     ShowAzBubble(jump.Letter);
-                    TrackList.ScrollIntoView(_view[jump.Offset], ScrollIntoViewAlignment.Leading);
+                    if (_view.Count > 0)
+                        TrackList.ScrollIntoView(_view[0], ScrollIntoViewAlignment.Leading);
                     await Task.Delay(700);
-                    Trace($"audit az jump {jump.Letter} offset={jump.Offset} " +
+                    Trace($"audit az jump {jump.Letter} count={jump.Count} " +
                           $"top={FindScrollViewer(TrackList)?.VerticalOffset:0}");
                     await ShotAsync("02c-songs-az-jump.png");
                 }
@@ -1516,7 +1518,7 @@ public sealed partial class MainWindow : Window
     {
         if (_trackCache.TryGetValue(t.Id, out var cached))
         {
-            cached.Favorite = t.Favorite;
+            cached.RefreshMetadata(t);
             return cached;
         }
         _trackCache[t.Id] = t;
@@ -1621,6 +1623,15 @@ public sealed partial class MainWindow : Window
 
     private async Task NavigateAsync(string tag)
     {
+        if (_viewMode == "songs" && tag != "songs")
+        {
+            _catalog?.ReleasePages();
+            _azTracks.Clear();
+            _azLetters.Clear();
+            AzRail.ItemsSource = null;
+            _azActive = null;
+            _azMode = false;
+        }
         try
         {
             switch (tag)
@@ -1734,10 +1745,10 @@ public sealed partial class MainWindow : Window
     private void ShowSongs()
     {
         _viewMode = "songs";
-        _base = _azMode && _azTracks.Count > 0 ? _azTracks : (_catalog?.Items.ToList() ?? _allTracks);
+        _base = _azMode ? _azTracks : (_catalog?.Items.ToList() ?? _allTracks);
         if (!_azMode && _catalog is not null) TrackList.ItemsSource = _catalog.Items;
         _context = "所有歌曲";
-        _subPrefix = _azMode ? "A–Z · " : "";
+        _subPrefix = _azMode ? $"A–Z · {_azActive?.Letter} · " : "";
         _backTarget = "home";
         ShowOnly(TracksView);
         ConfigureHeader("所有歌曲", "", sort: true, actions: true);
@@ -1775,27 +1786,17 @@ public sealed partial class MainWindow : Window
         else
         {
             _azMode = false;
+            _azTracks.Clear();
+            _azLetters.Clear();
+            AzRail.ItemsSource = null;
         }
         ShowSongs();
     }
 
     private async Task LoadAzDataAsync()
     {
-        var all = new List<Track>();
-        string? cursor = null;
-        do
-        {
-            var url = "tracks?limit=1000&order=az";
-            if (!string.IsNullOrEmpty(cursor)) url += "&cursor=" + Uri.EscapeDataString(cursor);
-            var page = await _api!.GetAsync<TracksResponse>(url);
-            all.AddRange(page.Items.Select(Unify));
-            cursor = page.NextCursor;
-        } while (!string.IsNullOrEmpty(cursor));
-
+        // A–Z 只常驻 27 个计数块；曲目按字母块懒加载，不再把整库对象留在内存。
         var index = await _api!.GetAsync<IndexResponse>("index");
-        _azTracks = all;
-        foreach (var t in _azTracks) PrepareTrack(t);
-
         var byLetter = index.Blocks
             .GroupBy(b => b.Letter)
             .ToDictionary(g => g.Key, g => g.First());
@@ -1803,21 +1804,44 @@ public sealed partial class MainWindow : Window
         foreach (var l in "ABCDEFGHIJKLMNOPQRSTUVWXYZ#")
         {
             letters.Add(byLetter.TryGetValue(l.ToString(), out var b)
-                ? new AzLetter { Letter = l.ToString(), Offset = b.Offset, Count = b.Count }
+                ? new AzLetter { Letter = l.ToString(), Offset = 0, Count = b.Count }
                 : new AzLetter { Letter = l.ToString(), Offset = 0, Count = 0 });
         }
         _azLetters = letters;
         _azActive = null;
         AzRail.ItemsSource = _azLetters;
+        var first = letters.FirstOrDefault(l => l.Count > 0);
+        if (first is not null) await LoadAzLetterAsync(first);
     }
 
-    private void AzLetter_Click(object sender, RoutedEventArgs e)
+    private async Task LoadAzLetterAsync(AzLetter letter)
+    {
+        var tracks = await LoadAllTracksAsync(
+            $"tracks?order=az&letter={Uri.EscapeDataString(letter.Letter)}");
+        _azTracks = tracks;
+        _subPrefix = $"A–Z · {letter.Letter} · ";
+        SetAzActive(letter);
+        if (_azMode)
+        {
+            RefreshTracks();
+            if (_view.Count > 0)
+                TrackList.ScrollIntoView(_view[0], ScrollIntoViewAlignment.Leading);
+        }
+    }
+
+    private async void AzLetter_Click(object sender, RoutedEventArgs e)
     {
         if (!_azMode || (sender as FrameworkElement)?.DataContext is not AzLetter letter) return;
-        if (letter.Count <= 0 || letter.Offset < 0 || letter.Offset >= _view.Count) return;
-        SetAzActive(letter);
-        ShowAzBubble(letter.Letter);
-        TrackList.ScrollIntoView(_view[letter.Offset], ScrollIntoViewAlignment.Leading);
+        if (letter.Count <= 0 || ReferenceEquals(_azActive, letter)) return;
+        try
+        {
+            await LoadAzLetterAsync(letter);
+            ShowAzBubble(letter.Letter);
+        }
+        catch (Exception ex)
+        {
+            ShowToast("字母块加载失败：" + ex.Message);
+        }
     }
 
     private void SetAzActive(AzLetter letter)
@@ -1878,16 +1902,7 @@ public sealed partial class MainWindow : Window
 
     private void SyncAzActiveFromOffset()
     {
-        if (!_azMode || _view.Count == 0 || _azLetters.Count == 0 || _azScroll is null) return;
-        // 行高固定 56 + 上下各 1px 边距；ListView 虚拟化时也只有这一种行高
-        var index = (int)Math.Round(_azScroll.VerticalOffset / 58.0);
-        index = Math.Clamp(index, 0, _view.Count - 1);
-        AzLetter? found = null;
-        foreach (var letter in _azLetters)
-        {
-            if (letter.Count > 0 && letter.Offset <= index) found = letter;
-        }
-        if (found is not null) SetAzActive(found);
+        // 当前列表只含一个字母块，滚动位置不能再推断“当前字母”；活动项由点击/加载决定。
     }
 
     private async Task ShowFavoritesAsync()
@@ -2257,9 +2272,11 @@ public sealed partial class MainWindow : Window
         {
             await _catalog.LoadNextPageAsync();
             if (_viewMode != "songs" || _azMode || _catalog.Items.Count == before) return;
-            foreach (var track in _catalog.Items.Skip(before)) PrepareTrack(track);
-            _base = _catalog.Items.ToList();
-            _view = _base;
+            var added = _catalog.Items.Skip(before).ToList();
+            foreach (var track in added) PrepareTrack(track);
+            // 后续页只追加引用，不反复复制已加载的整份列表。
+            _view.AddRange(added);
+            _base = _view;
             ViewSub.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
                 ? $"{_subPrefix}{_catalog.Total:N0} 首"
                 : $"{_subPrefix}{_view.Count:N0} / {_catalog.Total:N0} 首";
@@ -2873,13 +2890,12 @@ public sealed partial class MainWindow : Window
 
     private async Task PlayPlaylistAsync(PlaylistInfo pl)
     {
-        var r = await _api!.GetAsync<TracksResponse>($"playlist/{pl.Id}?limit=5000");
-        if (r.Items.Count == 0)
+        var list = await LoadAllTracksAsync($"playlist/{pl.Id}");
+        if (list.Count == 0)
         {
             ShowToast("这个歌单还是空的");
             return;
         }
-        var list = r.Items.Select(Unify).ToList();
         foreach (var t in list) PrepareTrack(t);
         await _player!.PlayFromAsync(list, 0, pl.Name);
     }
@@ -2920,16 +2936,16 @@ public sealed partial class MainWindow : Window
 
     private async Task DeletePlaylistAsync(PlaylistInfo pl)
     {
-        var tracks = await _api!.GetAsync<TracksResponse>($"playlist/{pl.Id}?limit=5000");
+        var tracks = await LoadAllTracksAsync($"playlist/{pl.Id}");
         var snap = new
         {
             id = pl.Id,
             name = pl.Name,
             sort_order = pl.SortOrder,
             pinned = pl.Pinned,
-            track_ids = tracks.Items.Select(t => t.Id).ToArray(),
+            track_ids = tracks.Select(t => t.Id).ToArray(),
         };
-        await _api.PostAsync("playlists/delete", new { id = pl.Id });
+        await _api!.PostAsync("playlists/delete", new { id = pl.Id });
         await RefreshPlaylistsAsync();
         var wasViewing = _viewMode == "playlist" && _playlistId == pl.Id;
         if (wasViewing) await GoToAsync(_backTarget);

@@ -3,7 +3,7 @@
 ## 本地运行
 
 ```bash
-python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs --dotnet /path/to/dotnet
+python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs,update,performance,a11y --dotnet /path/to/dotnet
 ```
 
 - `static`：Python 编译检查。
@@ -12,7 +12,10 @@ python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs --do
 - `audio`：`tools/test_audioplay.py`，离线 PCM、fake stream、变异对照，不开真实设备。
 - `lyrics`：示例 LRC 解析。
 - `sbom`：运行时依赖与许可证清单。
-- `docs`：现行文档存在性。
+- `docs`：文档非空、无旧 Runtime/占位符、版本一致且关键主题齐全。
+- `update`：更新清单、发布者指纹、原子替换与失败回滚。
+- `performance`：1200 首夹具上的分页、排序、收藏过滤与长队列恢复。
+- `a11y`：主要控件读屏名称、系统焦点视觉与高对比配色契约。
 - `ui`：.NET 10 Release 构建、生成示例曲库、私有桌面启动与截图，不抢用户前台。
 
 ## 验收纪律

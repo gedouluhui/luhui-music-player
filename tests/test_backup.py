@@ -20,7 +20,7 @@ def _isolated_env(root: Path):
 
 with tempfile.TemporaryDirectory(prefix="salt-backup-import-") as folder:
     with mock.patch.dict(os.environ, _isolated_env(Path(folder))):
-        from sp import backup, db
+        from sp import backup, db, scanner
 
 
 class TestBackup(unittest.TestCase):
@@ -56,6 +56,41 @@ class TestBackup(unittest.TestCase):
         corrupt = backup.restore_backup(path)
         self.assertIsNotNone(db.query_one("SELECT id FROM playlists WHERE name='keep'"))
         self.assertTrue(corrupt.exists())
+
+    def test_restore_waits_for_scan_data_lock(self):
+        path = backup.create_backup()
+        db.write("DELETE FROM playlists")
+        started = threading.Event()
+        finished = threading.Event()
+        errors = []
+
+        def restore():
+            started.set()
+            try:
+                backup.restore_backup(path)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+
+        with scanner._SCAN_DATA_LOCK:
+            worker = threading.Thread(target=restore, daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(2))
+            self.assertFalse(finished.wait(0.2), "restore overlapped an active scan")
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(db.query_one("SELECT id FROM playlists WHERE name='keep'"))
+
+    def test_restore_replace_failure_keeps_original_database(self):
+        path = backup.create_backup()
+        db.write("DELETE FROM playlists")
+        with mock.patch("sp.backup.os.replace", side_effect=OSError("injected replace failure")):
+            with self.assertRaises(OSError):
+                backup.restore_backup(path)
+        self.assertIsNone(db.query_one("SELECT id FROM playlists WHERE name='keep'"))
+        self.assertTrue(backup.integrity_check(db.db_path())["ok"])
 
     def test_corrupt_backup_is_rejected(self):
         path = backup.create_backup()

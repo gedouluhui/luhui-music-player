@@ -2789,9 +2789,10 @@ def test_bit_perfect_knobs():
         e._source_bits, e._source_ch = 24, 6
     ok, why = _bp(e, {"device_bit_perfect": True, "rate": e._rate, "bits": 16, "ch": 2,
                       "source_bits": 0, "source_rate": 44100, "source_ch": 0})
-    check("施工图明写 source_bits=0/source_ch=0 ⇒ 不许拿引擎里上一首的残值当答案",
-          ok is False and any("没量到" in r for r in why)
-          and not any("声道" in r for r in why), str(why))
+    check("施工图明写 source_bits=0/source_ch=0 ⇒ 两项都按未知阻塞，不拿上一首残值作答",
+          ok is False and any("源位深没量到" in r for r in why)
+          and any("源声道数没量到" in r for r in why)
+          and not any("24 位" in r or "5.1" in r for r in why), str(why))
     # EQ 那一条单独走（要的是「十段里真的挂了几节」这个真值，不是开关位）
     e.stop()
     _arm(e)

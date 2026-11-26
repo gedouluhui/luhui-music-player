@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import ExitStack
@@ -73,6 +74,17 @@ class TestScalePagination(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.loads(response.read())
 
+    def post(self, path: str, body):
+        request = urllib.request.Request(
+            self.url + path,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"X-Salt-Token": self.server.api_token,
+                     "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read())
+
     def test_cursor_pages_do_not_overlap_or_skip(self):
         first = self.get("/api/tracks?limit=200")
         self.assertIn("next_cursor", first)
@@ -106,10 +118,63 @@ class TestScalePagination(unittest.TestCase):
         self.assertEqual(len(second["items"]), 50)
         self.assertNotEqual(first["items"][-1]["id"], second["items"][0]["id"])
 
+    def test_favorites_filter_missing_tracks_before_pagination(self):
+        db.write("INSERT INTO favorites(track_id, added_at) SELECT id, added_at FROM tracks ORDER BY id LIMIT 250")
+        db.write("UPDATE tracks SET missing = 1 WHERE id IN "
+                 "(SELECT id FROM tracks ORDER BY id LIMIT 150)")
+        first = self.get("/api/favorites?limit=200")
+        self.assertEqual(first["total"], 100)
+        self.assertEqual(len(first["items"]), 100)
+        self.assertIsNone(first["next_cursor"])
+
+    def test_cursor_is_bound_to_database_write_generation(self):
+        first = self.get("/api/tracks?limit=200")
+        cursor = urllib.parse.quote(first["next_cursor"], safe="")
+        db.write("UPDATE tracks SET title = title WHERE id = 1")
+        request = urllib.request.Request(
+            self.url + "/api/tracks?limit=200&cursor=" + cursor,
+            headers={"X-Salt-Token": self.server.api_token})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        self.assertEqual(caught.exception.code, 409)
+        self.assertEqual(json.loads(caught.exception.read())["error"], "cursor_stale")
+
+    def test_random_cursor_keeps_one_seed_across_pages(self):
+        first = self.get("/api/tracks?order=random&limit=200")
+        cursor = urllib.parse.quote(first["next_cursor"], safe="")
+        second = self.get("/api/tracks?order=random&limit=200&cursor=" + cursor)
+        repeated = self.get("/api/tracks?order=random&limit=200&cursor=" + cursor)
+        self.assertEqual(second["items"], repeated["items"])
+        self.assertFalse({int(x["id"]) for x in first["items"]}
+                         & {int(x["id"]) for x in second["items"]})
+
+    def test_default_descending_order_reverses_the_full_stable_key(self):
+        result = self.get("/api/tracks?order=default&dir=desc&limit=1000")
+        artists = [str(row["artist"]).casefold() for row in result["items"]]
+        self.assertEqual(artists, sorted(artists, reverse=True))
+
     def test_server_side_search_returns_only_matching_rows(self):
         result = self.get("/api/tracks?q=Song%2001199&limit=200")
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["items"][0]["title"], "Song 01199")
+
+    def test_queue_save_never_silently_truncates_long_queues(self):
+        ids = list(range(1, 6002))
+        saved = self.post("/api/queue", {"items": ids, "index": 0})
+        self.assertEqual(saved["saved"], len(ids))
+        self.assertEqual(db.get_meta("queue")["items"], ids)
+        restored = self.get("/api/queue")
+        self.assertEqual([row["id"] for row in restored["queue"]], list(range(1, 1201)))
+
+    def test_queue_index_tracks_current_id_after_missing_rows_are_filtered(self):
+        ids = [int(r["id"]) for r in db.query("SELECT id FROM tracks ORDER BY id LIMIT 3")]
+        self.post("/api/queue", {"items": ids, "index": 2, "track_id": ids[2]})
+        db.write("UPDATE tracks SET missing = 1 WHERE id = ?", (ids[1],))
+
+        restored = self.get("/api/queue")
+        self.assertEqual([row["id"] for row in restored["queue"]], [ids[0], ids[2]])
+        self.assertEqual(restored["index"], 1)
+        self.assertEqual(restored["track_id"], ids[2])
 
 
 if __name__ == "__main__":

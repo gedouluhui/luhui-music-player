@@ -28,8 +28,11 @@ namespace SaltPlayer.Native.Models
     public sealed class Track
     {
         [JsonPropertyName("id")] public long Id { get; set; }
+        [JsonPropertyName("title")] public string? Title { get; set; }
+        [JsonPropertyName("artist")] public string? Artist { get; set; }
+        [JsonPropertyName("album")] public string? Album { get; set; }
         [JsonPropertyName("duration")] public double? Duration { get; set; }
-        public bool Favorite { get; set; }
+        [JsonPropertyName("favorite")] public bool Favorite { get; set; }
         public bool IsPlaying { get; set; }
     }
     public sealed class SettingsDto
@@ -42,7 +45,15 @@ namespace SaltPlayer.Native.Models
         public bool Gapless { get; set; } = true;
         public double CrossfadeSec { get; set; }
     }
-    public sealed record UpdateInfo(string PackagePath, string Sha256, bool AllowUnsigned = false);
+    public sealed record UpdateInfo(string PackagePath, string Sha256, bool AllowUnsigned = false,
+        string? PublisherThumbprint = null, string? InstallDirectory = null, object? Manifest = null);
+    public sealed class UpdateResponse
+    {
+        [JsonPropertyName("ok")] public bool Ok { get; set; }
+        [JsonPropertyName("path")] public string? Path { get; set; }
+        [JsonPropertyName("rollback")] public string? Rollback { get; set; }
+        [JsonPropertyName("error")] public string? Error { get; set; }
+    }
     public sealed class TracksResponse
     {
         [JsonPropertyName("ok")] public bool Ok { get; set; }

@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 
-from . import db
+from . import db, scanner
 from .config import data_root
 
 
@@ -71,14 +71,29 @@ def restore_backup(path: Path | str) -> Path:
     if not checked["ok"]:
         raise ValueError("备份完整性检查失败：" + checked["detail"])
     target = db.db_path()
-    with db._LOCK:
+    with scanner._SCAN_DATA_LOCK, db._LOCK:
         if db._CONN is not None:
             db._CONN.close()
             db._CONN = None
         corrupt = target.with_name(target.name + f".corrupt-{int(time.time() * 1000)}")
-        if target.exists():
-            shutil.copy2(target, corrupt)
-        shutil.copy2(source, target)
+        staged = target.with_name(target.name + f".restore-{time.time_ns()}.tmp")
+        try:
+            # Validate the staged copy, not merely the source: this is the exact
+            # byte sequence that will become the live database.
+            shutil.copy2(source, staged)
+            checked = integrity_check(staged)
+            if not checked["ok"]:
+                raise ValueError("恢复副本完整性检查失败：" + checked["detail"])
+            with staged.open("r+b") as handle:
+                os.fsync(handle.fileno())
+            if target.exists():
+                shutil.copy2(target, corrupt)
+            for suffix in ("-wal", "-shm"):
+                Path(str(target) + suffix).unlink(missing_ok=True)
+            os.replace(staged, target)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
         db._COUNT_CACHE.clear()
         db._WRITE_GEN += 1
         db.conn().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()

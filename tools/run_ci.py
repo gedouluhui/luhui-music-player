@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,13 +28,37 @@ def docs_gate() -> bool:
     if missing:
         print("missing docs: " + ", ".join(missing), flush=True)
         return False
-    print("docs present", flush=True)
+    texts = {name: (ROOT / name).read_text(encoding="utf-8") for name in REQUIRED_DOCS}
+    empty = [name for name, text in texts.items() if len(text.strip()) < 40]
+    stale = [name for name, text in texts.items()
+             if re.search(r"\.NET 8|net8\.0|\bTODO\b|\bTBD\b", text)]
+    if empty or stale:
+        print(f"empty docs: {empty}; stale/placeholder docs: {stale}", flush=True)
+        return False
+    try:
+        version = re.search(r"__version__\s*=\s*[\"']([^\"']+)",
+                            (ROOT / "sp" / "__init__.py").read_text(encoding="utf-8")).group(1)
+    except (OSError, AttributeError):
+        print("Python version anchor missing", flush=True)
+        return False
+    for name in ("README.md", "CHANGELOG.md", "docs/release.md"):
+        if version not in texts[name]:
+            print(f"version {version} missing from {name}", flush=True)
+            return False
+    keywords = {"docs/architecture.md": "SQLite", "docs/audio.md": "crossfade",
+                "docs/testing.md": "unittest", "docs/accessibility.md": "焦点",
+                "docs/release.md": "回滚"}
+    for name, keyword in keywords.items():
+        if keyword not in texts[name]:
+            print(f"required topic {keyword!r} missing from {name}", flush=True)
+            return False
+    print(f"docs content and version {version} verified", flush=True)
     return True
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kinds", default="static,unit,contracts,audio,lyrics,sbom,docs")
+    parser.add_argument("--kinds", default="static,unit,contracts,audio,lyrics,sbom,docs,update,performance,a11y")
     parser.add_argument("--dotnet", default="dotnet")
     args = parser.parse_args()
     env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
@@ -59,6 +84,14 @@ def main() -> int:
                 ok = run(kind, [sys.executable, "tools/generate_sbom.py", "--check"], env)
             elif kind == "docs":
                 ok = docs_gate()
+            elif kind == "update":
+                ok = run(kind, [sys.executable, "-m", "unittest",
+                                "tests.test_update", "tests.test_portable", "-v"], env)
+            elif kind == "performance":
+                ok = run(kind, [sys.executable, "-m", "unittest", "tests.test_scale", "-v"], env)
+            elif kind == "a11y":
+                ok = run(kind, [sys.executable, "-m", "unittest",
+                                "tests.test_accessibility_contract", "tests.test_theme_contrast", "-v"], env)
             elif kind == "ui":
                 project = "native/SaltPlayer.Native/SaltPlayer.Native.csproj"
                 ok = run(kind, [args.dotnet, "build", project, "-c", "Release", "-p:Platform=x64",

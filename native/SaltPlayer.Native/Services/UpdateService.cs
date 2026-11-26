@@ -16,13 +16,25 @@ public sealed class UpdateService
     {
         try
         {
-            var response = await _api.PostAsync<OkResponse>("update/stage", new
+            var staged = await _api.PostAsync<UpdateResponse>("update/stage", new
             {
                 path = update.PackagePath,
                 sha256 = update.Sha256,
                 allow_unsigned = update.AllowUnsigned,
+                publisher_thumbprint = update.PublisherThumbprint,
+                manifest = update.Manifest,
             }, ct).ConfigureAwait(true);
-            return response.Ok;
+            if (!staged.Ok || string.IsNullOrWhiteSpace(staged.Path)) return false;
+            var applied = await _api.PostAsync<UpdateResponse>("update/apply", new
+            {
+                path = staged.Path,
+                sha256 = update.Sha256,
+                allow_unsigned = update.AllowUnsigned,
+                publisher_thumbprint = update.PublisherThumbprint,
+                manifest = update.Manifest,
+                install_dir = update.InstallDirectory ?? AppContext.BaseDirectory,
+            }, ct).ConfigureAwait(true);
+            return applied.Ok;
         }
         catch
         {

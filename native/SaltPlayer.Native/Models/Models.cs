@@ -241,6 +241,19 @@ public sealed class Track : ObservableObject
     [JsonIgnore] public string CoverUrl { get; set; } = "";
     [JsonIgnore] public string TooltipText => $"{TitleText}\n{ArtistText} · {AlbumText}";
 
+    public void RefreshMetadata(Track source)
+    {
+        TrackMetadata.Apply(this, source);
+        foreach (var name in TrackMetadata.Names) Raise(name);
+        Raise(nameof(TitleText));
+        Raise(nameof(ArtistText));
+        Raise(nameof(AlbumText));
+        Raise(nameof(DurationText));
+        Raise(nameof(FormatBadge));
+        Raise(nameof(QualityDetail));
+        Raise(nameof(TooltipText));
+    }
+
     // 不缓存 BitmapImage：某次加载失败（后端并发生成缩略图撞车等）时，x:Bind
     // 重新实现这一行会重新取值并重试，而不是把失败对象永久留在曲目上。
     [JsonIgnore] public Microsoft.UI.Xaml.Media.ImageSource? CoverImage =>
@@ -418,7 +431,16 @@ public sealed class PurgeResponse
     [JsonPropertyName("removed")] public int Removed { get; set; }
 }
 
-public sealed record UpdateInfo(string PackagePath, string Sha256, bool AllowUnsigned = false);
+public sealed record UpdateInfo(string PackagePath, string Sha256, bool AllowUnsigned = false,
+    string? PublisherThumbprint = null, string? InstallDirectory = null, object? Manifest = null);
+
+public sealed class UpdateResponse
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("rollback")] public string? Rollback { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
 
 public sealed class BackupInfo
 {

@@ -21,7 +21,7 @@ import win32service
 ROOT = Path(__file__).resolve().parent
 EXE = Path(sys.argv[1]) if len(sys.argv) > 1 else (
     ROOT / "SaltPlayer.Native" / "bin" / "x64" / "Debug" /
-    "net8.0-windows10.0.19041.0" / "win-x64" / "LuHuiMusic.exe")
+    "net10.0-windows10.0.19041.0" / "win-x64" / "LuHuiMusic.exe")
 
 DESKTOP = "SaltNativeAudit"
 user32 = ctypes.WinDLL("user32", use_last_error=True)

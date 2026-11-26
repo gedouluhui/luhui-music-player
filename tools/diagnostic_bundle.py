@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -14,6 +15,20 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from sp import __version__  # noqa: E402
 from sp.config import data_root  # noqa: E402
+
+
+def redact(data: bytes) -> bytes:
+    text = data.decode("utf-8", errors="replace")
+    secrets = [value for value in (os.environ.get("SALTPLAYER_API_TOKEN"),
+                                   os.environ.get("SALTPLAYER_NATIVE_TOKEN")) if value]
+    for secret in secrets:
+        text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"(?i)([?&](?:token|api_token)=)[^&\s\"']+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(X-Salt-Token[\"']?\s*[:=]\s*)[^,\s\"']+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(Salt-Token=)[^;,\s\"']+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)\b[A-Z]:[\\/](?:[^\\/\s:\"<>|]+[\\/])*[^\\/\s:\"<>|]*", "[PATH]", text)
+    text = re.sub(r"(?<![A-Za-z0-9])/(?:home|Users)/[^\s\"']+", "[PATH]", text)
+    return text.encode("utf-8")
 
 
 def create(output: Path) -> Path:
@@ -33,7 +48,7 @@ def create(output: Path) -> Path:
                     data = path.read_bytes()[-1_000_000:]
                 except OSError:
                     continue
-                archive.writestr("logs/" + path.name, data)
+                archive.writestr("logs/" + path.name, redact(data))
     return output
 
 

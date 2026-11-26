@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
 from .config import db_path, normalize_path
@@ -175,6 +176,25 @@ def ensure_columns(c: sqlite3.Connection) -> None:
         c.rollback()
         raise sqlite3.OperationalError("数据库迁移失败: " + "; ".join(errors))
     c.commit()
+
+
+@contextmanager
+def read_snapshot():
+    """Hold one SQLite read snapshot while a paged response is assembled.
+
+    The process lock also keeps the shared connection stable; BEGIN preserves the
+    same view even if another process writes to the WAL between rows and COUNT.
+    """
+    with _LOCK:
+        c = conn()
+        nested = c.in_transaction
+        if not nested:
+            c.execute("BEGIN")
+        try:
+            yield
+        finally:
+            if not nested:
+                c.rollback()
 
 
 def query(sql: str, args: Iterable[Any] = ()) -> List[sqlite3.Row]:
@@ -547,7 +567,7 @@ def filter_tracks(
 
 
 def tracks_by_ids(ids: List[int], cols: str = TRACK_COLUMNS) -> List[Dict[str, Any]]:
-    """按给定顺序取多条：一条取行 + 一条收藏 + 一条播放统计，共 3 条 SQL。
+    """按给定顺序批量取多条，并按 500 个 id 分片以兼容 SQLite 变量上限。
 
     以前这里是对每个 id 调 get_track()，而 get_track 里的 _decorate 每条又要发两条，
     于是 500 首收藏 = 1501 条 SQL（实测，见 tools/scale_before.log）。收藏/历史/队列
@@ -556,14 +576,20 @@ def tracks_by_ids(ids: List[int], cols: str = TRACK_COLUMNS) -> List[Dict[str, A
     ids = [int(i) for i in ids]
     if not ids:
         return []
-    ph = ",".join("?" * len(ids))
-    by = {int(r["id"]): dict(r) for r in
-          query(f"SELECT {cols} FROM tracks WHERE id IN ({ph})", ids)}
-    fav = {int(r["track_id"]) for r in
-           query(f"SELECT track_id FROM favorites WHERE track_id IN ({ph})", ids)}
-    plays: Dict[int, Any] = {int(r["track_id"]): r for r in query(
-        f"SELECT track_id, COUNT(*) AS n, MAX(played_at) AS last FROM plays "
-        f"WHERE track_id IN ({ph}) GROUP BY track_id", ids)}
+    by: Dict[int, Any] = {}
+    fav = set()
+    plays: Dict[int, Any] = {}
+    # SQLite 老构建的变量上限是 999；长队列不能靠一条巨型 IN 查询恢复。
+    for start in range(0, len(ids), _SQL_CHUNK):
+        chunk = ids[start:start + _SQL_CHUNK]
+        ph = ",".join("?" * len(chunk))
+        by.update({int(r["id"]): dict(r) for r in
+                   query(f"SELECT {cols} FROM tracks WHERE id IN ({ph})", chunk)})
+        fav.update(int(r["track_id"]) for r in
+                   query(f"SELECT track_id FROM favorites WHERE track_id IN ({ph})", chunk))
+        plays.update({int(r["track_id"]): r for r in query(
+            f"SELECT track_id, COUNT(*) AS n, MAX(played_at) AS last FROM plays "
+            f"WHERE track_id IN ({ph}) GROUP BY track_id", chunk)})
     out = []
     for tid in ids:                     # 保持调用方给的顺序（历史/队列/拖拽都靠它）
         d = by.get(tid)
@@ -635,8 +661,11 @@ def rename_playlist(pid: int, name: str) -> None:
 
 
 def delete_playlist(pid: int) -> None:
-    write("DELETE FROM playlist_items WHERE playlist_id = ?", (pid,))
-    write("DELETE FROM playlists WHERE id = ?", (pid,))
+    # 条目和歌单必须同生共死：独立连接不能看到“条目没了、歌单还在”的半删除态。
+    batch([
+        ("DELETE FROM playlist_items WHERE playlist_id = ?", (pid,)),
+        ("DELETE FROM playlists WHERE id = ?", (pid,)),
+    ])
 
 
 def restore_playlist(snap: Dict[str, Any]) -> int:
@@ -655,27 +684,51 @@ def restore_playlist(snap: Dict[str, Any]) -> int:
     now = time.time()
     raw_id = snap.get("id")
     pid = int(raw_id) if str(raw_id).isdigit() else None
-    if pid is not None and query_one("SELECT id FROM playlists WHERE id = ?", (pid,)):
-        pid = None
-    if query_one("SELECT id FROM playlists WHERE name = ?", (name,)):
-        base, i = name, 2
-        while query_one("SELECT id FROM playlists WHERE name = ?", (f"{base}（恢复 {i}）",)):
-            i += 1
-        name, pid = f"{base}（恢复 {i}）", None
-    new_id = write(
-        "INSERT INTO playlists(id, name, sort_order, created_at, updated_at, pinned) VALUES(?,?,?,?,?,?)",
-        (pid, name, int(snap.get("sort_order") or 0),
-         float(snap.get("created_at") or now), now, 1 if snap.get("pinned") else 0),
-    )
     ids = [int(x) for x in (snap.get("track_ids") or []) if str(x).isdigit()]
-    if ids:
-        ph = ",".join("?" * len(ids))
-        alive = {int(r["id"]) for r in
-                 query(f"SELECT id FROM tracks WHERE id IN ({ph}) AND missing = 0", ids)}
-        batch([("INSERT OR IGNORE INTO playlist_items(playlist_id, track_id, position, added_at)"
-                " VALUES(?,?,?,?)", (new_id, tid, pos, now))
-               for pos, tid in enumerate(ids) if tid in alive])
-    return int(new_id)
+    global _WRITE_GEN
+    with _LOCK:
+        c = conn()
+        try:
+            # 名字冲突检查、歌单插入、存活过滤和条目写入共用一次写事务。
+            # 任一条目失败时，刚恢复出来的空歌单也必须一起消失。
+            c.execute("BEGIN IMMEDIATE")
+            if pid is not None and c.execute(
+                    "SELECT id FROM playlists WHERE id = ?", (pid,)).fetchone():
+                pid = None
+            if c.execute("SELECT id FROM playlists WHERE name = ?", (name,)).fetchone():
+                base, i = name, 2
+                while c.execute(
+                        "SELECT id FROM playlists WHERE name = ?",
+                        (f"{base}（恢复 {i}）",)).fetchone():
+                    i += 1
+                name, pid = f"{base}（恢复 {i}）", None
+            cur = c.execute(
+                "INSERT INTO playlists(id, name, sort_order, created_at, updated_at, pinned) "
+                "VALUES(?,?,?,?,?,?)",
+                (pid, name, int(snap.get("sort_order") or 0),
+                 float(snap.get("created_at") or now), now, 1 if snap.get("pinned") else 0),
+            )
+            new_id = int(cur.lastrowid)
+            alive = set()
+            for start in range(0, len(ids), _SQL_CHUNK):
+                chunk = ids[start:start + _SQL_CHUNK]
+                ph = ",".join("?" * len(chunk))
+                alive.update(int(r["id"]) for r in c.execute(
+                    f"SELECT id FROM tracks WHERE id IN ({ph}) AND missing = 0", chunk))
+            for pos, tid in enumerate(ids):
+                if tid in alive:
+                    c.execute(
+                        "INSERT OR IGNORE INTO playlist_items"
+                        "(playlist_id, track_id, position, added_at) VALUES(?,?,?,?)",
+                        (new_id, tid, pos, now),
+                    )
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        _WRITE_GEN += 1
+        _COUNT_CACHE.clear()
+    return new_id
 
 
 def set_playlist_pinned(pid: int, on: bool) -> None:
@@ -728,7 +781,7 @@ def playlist_tracks(pid: int, limit: int = 0, offset: int = 0,
         f"SELECT {(cols or track_cols('t.'))}, i.position AS pos, i.added_at AS item_added_at "
         f"FROM playlist_items i "
         f"JOIN tracks t ON t.id = i.track_id WHERE i.playlist_id = ? AND t.missing = 0 "
-        f"ORDER BY i.position"
+        f"ORDER BY i.position, i.track_id"
     )
     if limit:
         sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
@@ -864,13 +917,20 @@ def recent_ids(limit: int = 50) -> List[int]:
 
 
 def favorite_rows(limit: int = 0, offset: int = 0, cols: Optional[str] = None) -> List[Dict[str, Any]]:
-    """收藏列表（带 total 由调用方另取）。ORDER BY added_at 走 idx_fav_added。"""
-    sql = "SELECT track_id FROM favorites ORDER BY added_at DESC"
+    """收藏列表；先过滤失效曲目再分页，避免空页和游标不前进。"""
+    sql = ("SELECT f.track_id FROM favorites f JOIN tracks t ON t.id = f.track_id "
+           "WHERE t.missing = 0 ORDER BY f.added_at DESC, f.track_id DESC")
     args: List[Any] = []
     if limit:
         sql += " LIMIT ? OFFSET ?"
         args = [int(limit), int(offset)]
     return tracks_by_ids([int(r["track_id"]) for r in query(sql, args)], cols or TRACK_COLUMNS)
+
+
+def favorite_count() -> int:
+    row = query_one("SELECT COUNT(*) AS n FROM favorites f JOIN tracks t ON t.id = f.track_id "
+                    "WHERE t.missing = 0")
+    return int(row["n"]) if row else 0
 
 
 def recent_rows(limit: int = 60, cols: Optional[str] = None) -> List[Dict[str, Any]]:

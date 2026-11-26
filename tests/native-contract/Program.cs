@@ -36,6 +36,14 @@ Test("error detail has a bounded display length", () =>
     Check(state.Error!.Length <= 1024, "unbounded error display");
 });
 Test("duplicate error detail is rejected instead of ambiguous interpretation", () => Reject("{\"detail\":\"first\",\"detail\":\"second\"}"));
+Test("cached track metadata refreshes without replacing object identity", () =>
+{
+    var cached = new Track { Id = 7, Title = "old", Duration = 10 };
+    var fresh = new Track { Id = 7, Title = "new", Duration = 20, Favorite = true };
+    SaltPlayer.Native.Models.TrackMetadata.Apply(cached, fresh);
+    Check(cached.Title == "new" && cached.Duration == 20 && cached.Favorite,
+        "cached metadata stayed stale");
+});
 
 object Decision(NativeState state)
 {
@@ -96,6 +104,8 @@ const string ErrorState = "{\"ok\":true,\"playing\":false,\"position\":2,\"durat
 }
 Task Poll(SaltPlayer.Native.Services.PlayerService player) => (Task)player.GetType()
     .GetMethod("PollAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(player, null)!;
+Task SaveQueue(SaltPlayer.Native.Services.PlayerService player) => (Task)player.GetType()
+    .GetMethod("SaveQueueAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(player, null)!;
 Test("real PlayerService refuses failed play response", () =>
 {
     var (player, api) = Service();
@@ -175,6 +185,45 @@ Test("clearing the queue persists an empty queue", () =>
     Check(call.Payload.Contains("\"items\":[]"), "empty queue was not sent to the backend");
 });
 
+Test("queue saves are serialized and coalesce changes made during a save", () =>
+{
+    var (player, api) = Service();
+    player.Queue.Add(new Track { Id = 1, Duration = 100 });
+    var entered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var active = 0;
+    var maxActive = 0;
+    api.Handler = async (_, path, _) =>
+    {
+        if (path != "queue") return "{\"ok\":true}";
+        var now = Interlocked.Increment(ref active);
+        var observed = Volatile.Read(ref maxActive);
+        while (now > observed && Interlocked.CompareExchange(ref maxActive, now, observed) != observed)
+            observed = Volatile.Read(ref maxActive);
+        try
+        {
+            if (now == 1)
+            {
+                entered.SetResult("ready");
+                await release.Task;
+            }
+            return "{\"ok\":true}";
+        }
+        finally { Interlocked.Decrement(ref active); }
+    };
+
+    var first = SaveQueue(player);
+    entered.Task.Wait(TimeSpan.FromSeconds(2));
+    player.Queue.Add(new Track { Id = 2, Duration = 100 });
+    var second = SaveQueue(player);
+    Check(Volatile.Read(ref maxActive) == 1, "queue writes overlapped and could persist out of order");
+    release.SetResult("done");
+    Task.WaitAll(first, second);
+    var queueCalls = api.Calls.Where(c => c.Path == "queue").ToArray();
+    Check(queueCalls.Length == 2, "concurrent queue saves were not coalesced into one follow-up write");
+    Check(queueCalls[^1].Payload.Contains("\"items\":[1,2]"), "latest queue mutation was not persisted: " + queueCalls[^1].Payload);
+});
+
 Test("offline polling stops playback instead of leaving a frozen playing state", () =>
 {
     var (player, api) = Service();
@@ -208,6 +257,21 @@ Test("crossfade switches before natural end after prefetch", () =>
     Check(player.Current?.Id == 2 && player.IsPlaying, "crossfade did not advance to the prepared track");
 });
 
+Test("library catalog releases loaded pages when its view is left", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    api.Handler = (_, path, _) => Task.FromResult(JsonSerializer.Serialize(new { ok = true,
+        items = new[] { new { id = 1, title = "Song" } }, total = 1, next_cursor = (string?)null }));
+    var catalog = new SaltPlayer.Native.Services.LibraryCatalog(api);
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 1, "catalog fixture did not load");
+    catalog.ReleasePages();
+    Check(catalog.Items.Count == 0 && catalog.Total == 0 && catalog.NextCursor is null,
+        "leaving the view retained loaded track pages");
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 1, "catalog could not reload after release");
+});
+
 Test("library catalog loads cursor pages without materializing the full library", () =>
 {
     var api = new SaltPlayer.Native.Services.ApiClient();
@@ -228,15 +292,19 @@ Test("library catalog loads cursor pages without materializing the full library"
         "cursor pages overlapped or skipped");
 });
 
-Test("update service stages only through the guarded backend API", () =>
+Test("update service stages and applies only through guarded backend APIs", () =>
 {
     var api = new SaltPlayer.Native.Services.ApiClient();
+    api.Handler = (_, path, _) => Task.FromResult(path == "update/stage"
+        ? "{\"ok\":true,\"path\":\"C:/data/updates/app.zip\"}" : "{\"ok\":true}");
     var service = new SaltPlayer.Native.Services.UpdateService(api);
     var ok = service.CheckAndApplyAsync(new SaltPlayer.Native.Models.UpdateInfo(
         "C:/updates/app.zip", new string('a', 64), false)).GetAwaiter().GetResult();
-    Check(ok, "update staging failed");
+    Check(ok, "update staging/apply failed");
     Check(api.Calls.Any(c => c.Path == "update/stage" && c.Payload.Contains("app.zip")),
-        "guarded update endpoint not called");
+        "guarded staging endpoint not called");
+    Check(api.Calls.Any(c => c.Path == "update/apply" && c.Payload.Contains("app.zip")),
+        "guarded apply endpoint not called");
 });
 
 string? ProtocolError(string json)

@@ -51,7 +51,8 @@ if ($LASTEXITCODE -ne 0) { throw "locked Python dependency install failed" }
 
 python (Join-Path $Root "packaging/verify_portable.py") $Stage --create-manifest
 if ($LASTEXITCODE -ne 0) { throw "manifest creation failed" }
-Compress-Archive -Path $Stage -DestinationPath $Zip -CompressionLevel Optimal
-python (Join-Path $Root "packaging/verify_portable.py") $Stage
-if ($LASTEXITCODE -ne 0) { throw "portable verification failed" }
+python (Join-Path $Root "packaging/verify_portable.py") $Stage --zip $Zip
+if ($LASTEXITCODE -ne 0) { throw "deterministic ZIP creation failed" }
+python (Join-Path $Root "packaging/verify_portable.py") $Zip
+if ($LASTEXITCODE -ne 0) { throw "final ZIP verification failed" }
 Write-Host "Portable package: $Zip"

@@ -49,6 +49,22 @@ public sealed class BackendService : IDisposable
         var external = Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_API");
         if (!string.IsNullOrWhiteSpace(external))
         {
+            if (!Uri.TryCreate(external, UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+                || (uri.Host != "127.0.0.1" && uri.Host != "localhost" && uri.Host != "::1"))
+            {
+                LastError = "SALTPLAYER_NATIVE_API 必须是本机回环 HTTP(S) 地址";
+                return false;
+            }
+            ApiToken = (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_TOKEN")
+                        ?? Environment.GetEnvironmentVariable("SALTPLAYER_API_TOKEN") ?? "").Trim();
+            if (ApiToken.Length == 0)
+            {
+                LastError = "外部后端需要 SALTPLAYER_NATIVE_TOKEN（或 SALTPLAYER_API_TOKEN）";
+                return false;
+            }
+            _probe.DefaultRequestHeaders.Remove("X-Salt-Token");
+            _probe.DefaultRequestHeaders.TryAddWithoutValidation("X-Salt-Token", ApiToken);
             BaseUrl = external.TrimEnd('/');
             Owned = false;
             return await WaitHealthyAsync(TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);

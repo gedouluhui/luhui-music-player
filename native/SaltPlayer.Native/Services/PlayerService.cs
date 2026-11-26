@@ -17,6 +17,8 @@ public sealed class PlayerService
     private readonly DispatcherTimer _poll;
     private readonly DispatcherTimer _saveTick;
     private readonly DispatcherTimer _volumeDebounce;
+    private readonly SemaphoreSlim _queueSaveGate = new(1, 1);
+    private bool _queueSaveDirty;
     private bool _polling;
     private bool _endHandled;
     private int _forcedNext = -1;
@@ -670,19 +672,35 @@ public sealed class PlayerService
 
     private async Task SaveQueueAsync()
     {
+        // 播放/拖队/定时保存可能同时触发。单写闸保证旧快照不会晚于新快照落盘；
+        // 写入期间的新变化只合并成紧接着的一次最新快照，不排队一串过期请求。
+        _queueSaveDirty = true;
+        await _queueSaveGate.WaitAsync().ConfigureAwait(true);
         try
         {
-            await _api.PostAsync("queue", new
+            while (_queueSaveDirty)
             {
-                items = Queue.Select(t => t.Id).ToArray(),
-                index = Index,
-                context = Context,
-                track_id = Current?.Id,
-                position = Position,
-            }).ConfigureAwait(true);
+                _queueSaveDirty = false;
+                try
+                {
+                    await _api.PostAsync("queue", new
+                    {
+                        items = Queue.Select(t => t.Id).ToArray(),
+                        index = Index,
+                        context = Context,
+                        track_id = Current?.Id,
+                        position = Position,
+                    }).ConfigureAwait(true);
+                }
+                catch
+                {
+                    if (!_queueSaveDirty) return;
+                }
+            }
         }
-        catch
+        finally
         {
+            _queueSaveGate.Release();
         }
     }
 
