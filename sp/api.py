@@ -5,6 +5,8 @@ no other network surface.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -274,6 +276,44 @@ def _paging(q: Dict[str, Any], default: int = 0, cap: int = 5000) -> tuple:
     if not limit and default:
         limit = default
     return max(0, min(limit, cap)), max(0, offset)
+
+
+TRACK_PAGE_DEFAULT = 200
+TRACK_PAGE_CAP = 1000
+
+
+def _track_cursor_fingerprint(q: Dict[str, Any]) -> str:
+    payload = {k: v for k, v in q.items() if k not in ("limit", "offset", "cursor")}
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _track_cursor(offset: int, fingerprint: str) -> str:
+    raw = json.dumps({"o": int(offset), "f": fingerprint}, separators=(",", ":")).encode("ascii")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _track_page(q: Dict[str, Any]) -> Tuple[int, int, bool, str]:
+    try:
+        requested = int(q.get("limit") or TRACK_PAGE_DEFAULT)
+    except (TypeError, ValueError):
+        requested = TRACK_PAGE_DEFAULT
+    limit = max(1, min(requested, TRACK_PAGE_CAP))
+    fingerprint = _track_cursor_fingerprint(q)
+    try:
+        offset = int(q.get("offset") or 0)
+    except (TypeError, ValueError):
+        offset = 0
+    token = str(q.get("cursor") or "")
+    if token:
+        try:
+            pad = "=" * (-len(token) % 4)
+            data = json.loads(base64.urlsafe_b64decode(token + pad))
+            if data.get("f") == fingerprint:
+                offset = max(0, int(data.get("o") or 0))
+        except Exception:
+            offset = 0
+    return limit, max(0, offset), requested > TRACK_PAGE_CAP, fingerprint
 
 
 # 列表默认排序：索引 idx_tracks_default_order 是 (missing, playable, artist, album,
@@ -885,16 +925,19 @@ class Handler(BaseHTTPRequestHandler):
         if q.get("dir", "asc").lower() == "desc" and sql_order not in (DEFAULT_ORDER_LIST,
                                                                        _ORDER_MAP["default"]):
             sql_order += " DESC"
-        limit = min(int(q.get("limit") or 0), 5000)
+        limit, offset, truncated, fingerprint = _track_page(q)
         cols = db.TRACK_COLUMNS if full else db.list_cols()
-        rows = db.filter_tracks(w, v, limit, int(q.get("offset") or 0), sql_order, cols)
+        rows = db.filter_tracks(w, v, limit, offset, sql_order, cols)
         if _truthy(q.get("with_cover")):
             # 有图没图都给地址：没图时后端会按这首歌的专辑/艺人生成色块。
             # 前端因此不必再挂占位块，行高也不会因为图片到没到而跳。
             for r in rows:
                 r["art_url"] = f"/api/cover?track_id={r['id']}&size=thumb"
         total = db.track_count(w, v)
-        return {"ok": True, "items": rows, "total": total}
+        next_cursor = (_track_cursor(offset + len(rows), fingerprint)
+                       if offset + len(rows) < total else None)
+        return {"ok": True, "items": rows, "total": total,
+                "next_cursor": next_cursor, "truncated": truncated}
 
     def _tracks_az(self, q: Dict[str, str], w: List[str], v: List[Any]) -> Dict[str, Any]:
         """A–Z 目录那一页：按拼音首字母分组排好的整串，翻 offset/limit，或过滤到某个字母。
@@ -911,15 +954,17 @@ class Handler(BaseHTTPRequestHandler):
         if letter:
             blk = next((b for b in m["blocks"] if b["letter"] == letter), None)
             ids = ids[blk["offset"]:blk["offset"] + blk["count"]] if blk else []
-        limit = min(int(q.get("limit") or 0), 5000)
-        offset = int(q.get("offset") or 0)
-        page = ids[offset:offset + limit] if limit else ids[offset:]
+        limit, offset, truncated, fingerprint = _track_page(q)
+        page = ids[offset:offset + limit]
         cols = db.TRACK_COLUMNS if _truthy(q.get("full")) else db.list_cols()
         rows = db.tracks_by_ids(page, cols)
         if _truthy(q.get("with_cover")):
             for r in rows:
                 r["art_url"] = f"/api/cover?track_id={r['id']}&size=thumb"
-        return {"ok": True, "items": rows, "total": len(ids)}
+        next_cursor = (_track_cursor(offset + len(rows), fingerprint)
+                       if offset + len(rows) < len(ids) else None)
+        return {"ok": True, "items": rows, "total": len(ids),
+                "next_cursor": next_cursor, "truncated": truncated}
 
     def _index(self, q: Dict[str, str]) -> Dict[str, Any]:
         """A–Z 目录的骨架：当前筛选下每个字母块的 {letter, offset, count} + 总数。
