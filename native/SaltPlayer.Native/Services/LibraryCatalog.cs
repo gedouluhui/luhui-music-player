@@ -54,12 +54,13 @@ public sealed class LibraryCatalog
     public async Task LoadNextPageAsync()
     {
         if (string.IsNullOrEmpty(NextCursor)) return;
+        var generation = _generation;
         try
         {
             await _gate.WaitAsync().ConfigureAwait(true);
             try
             {
-                await LoadPageAsync(_generation, NextCursor).ConfigureAwait(true);
+                await LoadPageAsync(generation, NextCursor).ConfigureAwait(true);
             }
             finally
             {
@@ -69,7 +70,8 @@ public sealed class LibraryCatalog
         catch (HttpRequestException ex) when (ex.Message.Contains("409")
                                                && ex.Message.Contains("cursor_stale"))
         {
-            await LoadFirstPageAsync(Query, Order, Descending).ConfigureAwait(true);
+            if (generation == _generation)
+                await LoadFirstPageAsync(Query, Order, Descending).ConfigureAwait(true);
         }
     }
 

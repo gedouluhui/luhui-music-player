@@ -7,7 +7,7 @@ python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs,upda
 ```
 
 - `static`：Python 编译检查。
-- `unit`：全部 unittest，包括协议、事务、扫描、分页、ReplayGain、备份、诊断与安全。
+- `unit`：全部 unittest，包括协议、事务、扫描、分页、ReplayGain、备份、诊断、安全与 Node.js Web 游标契约。
 - `contracts`：把生产 C# 模型与 PlayerService 复制到独立测试项目执行，不启动 WinUI。
 - `audio`：`tools/test_audioplay.py`，离线 PCM、fake stream、变异对照，不开真实设备。
 - `lyrics`：示例 LRC 解析。

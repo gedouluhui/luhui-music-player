@@ -898,14 +898,9 @@ def move_in_playlist(pid: int, track_id: int, new_pos: int) -> None:
     ids.remove(track_id)
     new_pos = max(0, min(len(ids), int(new_pos)))
     ids.insert(new_pos, track_id)
-    with _LOCK:
-        c = conn()
-        for i, tid in enumerate(ids):
-            c.execute(
-                "UPDATE playlist_items SET position = ? WHERE playlist_id = ? AND track_id = ?",
-                (i, pid, tid),
-            )
-        c.commit()
+    batch([("UPDATE playlist_items SET position = ? WHERE playlist_id = ? AND track_id = ?",
+            (i, pid, tid)) for i, tid in enumerate(ids)]
+          + [("UPDATE playlists SET updated_at = ? WHERE id = ?", (time.time(), pid))])
 
 
 def playlist_items(pid: int) -> List[sqlite3.Row]:

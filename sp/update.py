@@ -157,3 +157,18 @@ def apply_portable_update(path: Path | str, install_root: Path | str,
         return {"ok": False, "error": f"atomic update failed: {exc}"}
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def rollback_portable_update(install_root: Path | str, backup_root: Path | str) -> dict:
+    install = Path(install_root).resolve()
+    backup = Path(backup_root).resolve()
+    if not install.is_dir() or not backup.is_dir():
+        return {"ok": False, "error": "rollback directory missing"}
+    failed = install.with_name(install.name + f".failed-{time.time_ns()}")
+    os.replace(install, failed)
+    try:
+        os.replace(backup, install)
+    except BaseException:
+        os.replace(failed, install)
+        raise
+    return {"ok": True, "path": str(install), "failed_copy": str(failed)}

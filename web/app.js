@@ -1805,11 +1805,20 @@ function trackPageUrl(url, cursor) {
 async function fetchAllTracks(url) {
   const rows = [];
   let cursor = null;
-  do {
+  let restarted = false;
+  while (true) {
     const page = await api(trackPageUrl(url, cursor));
+    if (page.error === 'cursor_stale') {
+      if (restarted) throw new Error('曲库在加载期间持续变化，请重试');
+      rows.length = 0;
+      cursor = null;
+      restarted = true;
+      continue;
+    }
     rows.push(...(page.items || []));
     cursor = page.next_cursor || null;
-  } while (cursor);
+    if (!cursor) break;
+  }
   return rows;
 }
 

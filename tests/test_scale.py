@@ -139,6 +139,20 @@ class TestScalePagination(unittest.TestCase):
         self.assertEqual(caught.exception.code, 409)
         self.assertEqual(json.loads(caught.exception.read())["error"], "cursor_stale")
 
+    def test_playlist_move_invalidates_existing_playlist_cursor(self):
+        pid = db.create_playlist("move fixture")
+        ids = [int(r["id"]) for r in db.query("SELECT id FROM tracks ORDER BY id LIMIT 3")]
+        db.add_to_playlist(pid, ids)
+        first = self.get(f"/api/playlist/{pid}?limit=1")
+        cursor = urllib.parse.quote(first["next_cursor"], safe="")
+        self.post(f"/api/playlists/{pid}/move", {"track_id": ids[2], "position": 0})
+        request = urllib.request.Request(
+            self.url + f"/api/playlist/{pid}?limit=1&cursor=" + cursor,
+            headers={"X-Salt-Token": self.server.api_token})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        self.assertEqual(caught.exception.code, 409)
+
     def test_queue_and_history_writes_do_not_invalidate_catalog_cursor(self):
         first = self.get("/api/tracks?limit=200")
         cursor = urllib.parse.quote(first["next_cursor"], safe="")

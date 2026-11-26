@@ -294,6 +294,27 @@ Test("library catalog restarts from page one when a cursor goes stale", () =>
         "stale cursor did not restart cleanly");
 });
 
+Test("stale cursor recovery cannot repopulate a released catalog", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    SaltPlayer.Native.Services.LibraryCatalog? catalog = null;
+    api.Handler = (_, path, _) =>
+    {
+        if (path.Contains("cursor=c2"))
+        {
+            catalog!.ReleasePages();
+            throw new System.Net.Http.HttpRequestException("GET tracks → 409 cursor_stale");
+        }
+        return Task.FromResult(JsonSerializer.Serialize(new { ok = true,
+            items = new[] { new { id = 1, title = "Song" } }, total = 2, next_cursor = "c2" }));
+    };
+    catalog = new SaltPlayer.Native.Services.LibraryCatalog(api);
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    catalog.LoadNextPageAsync().GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 0 && catalog.NextCursor is null,
+        "stale recovery repopulated a view that had been released");
+});
+
 Test("library catalog loads cursor pages without materializing the full library", () =>
 {
     var api = new SaltPlayer.Native.Services.ApiClient();

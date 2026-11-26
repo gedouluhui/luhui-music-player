@@ -31,11 +31,13 @@ class TestAccessibilityContract(unittest.TestCase):
 
     def test_az_lazy_load_rejects_stale_requests(self):
         code = (XAML.parent / "MainWindow.xaml.cs").read_text(encoding="utf-8")
-        start = code.index("private async Task LoadAzLetterAsync")
+        start = code.index("private async Task<bool> LoadAzLetterAsync")
         block = code[start:start + 1800]
         self.assertIn("_azGeneration", block)
         self.assertIn("request != _azGeneration", block)
         self.assertIn("_viewMode != \"songs\"", block)
+        self.assertIn("generation is null || generation != _azGeneration", code)
+        self.assertIn("if (await LoadAzLetterAsync(letter)) ShowAzBubble", code)
 
     def test_custom_controls_restore_system_focus_visuals(self):
         app = (XAML.parent / "App.xaml").read_text(encoding="utf-8")

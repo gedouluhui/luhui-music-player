@@ -805,7 +805,11 @@ public sealed partial class MainWindow : Window
             // A–Z 字母轨：开启、跳一个字母、回到默认排序
             try
             {
-                if (_azTracks.Count == 0) await LoadAzDataAsync();
+                if (_azTracks.Count == 0)
+                {
+                    var generation = await LoadAzDataAsync();
+                    if (generation is null || generation != _azGeneration || _viewMode != "songs") return;
+                }
                 _azMode = true;
                 ShowSongs();
                 await Task.Delay(700);
@@ -815,15 +819,17 @@ public sealed partial class MainWindow : Window
                            ?? _azLetters.FirstOrDefault(l => l.Count > 0);
                 if (jump is not null)
                 {
-                    await LoadAzLetterAsync(jump);
-                    RefreshTracks();
-                    ShowAzBubble(jump.Letter);
-                    if (_view.Count > 0)
-                        TrackList.ScrollIntoView(_view[0], ScrollIntoViewAlignment.Leading);
-                    await Task.Delay(700);
-                    Trace($"audit az jump {jump.Letter} count={jump.Count} " +
-                          $"top={FindScrollViewer(TrackList)?.VerticalOffset:0}");
-                    await ShotAsync("02c-songs-az-jump.png");
+                    if (await LoadAzLetterAsync(jump))
+                    {
+                        RefreshTracks();
+                        ShowAzBubble(jump.Letter);
+                        if (_view.Count > 0)
+                            TrackList.ScrollIntoView(_view[0], ScrollIntoViewAlignment.Leading);
+                        await Task.Delay(700);
+                        Trace($"audit az jump {jump.Letter} count={jump.Count} " +
+                              $"top={FindScrollViewer(TrackList)?.VerticalOffset:0}");
+                        await ShotAsync("02c-songs-az-jump.png");
+                    }
                 }
                 _azMode = false;
                 ShowSongs();
@@ -1789,7 +1795,11 @@ public sealed partial class MainWindow : Window
         {
             try
             {
-                if (_azTracks.Count == 0) await LoadAzDataAsync();
+                if (_azTracks.Count == 0)
+                {
+                    var generation = await LoadAzDataAsync();
+                    if (generation is null || generation != _azGeneration || _viewMode != "songs") return;
+                }
                 _azMode = true;
             }
             catch (Exception ex)
@@ -1809,12 +1819,12 @@ public sealed partial class MainWindow : Window
         ShowSongs();
     }
 
-    private async Task LoadAzDataAsync()
+    private async Task<int?> LoadAzDataAsync()
     {
         // A–Z 只常驻 27 个计数块；曲目按字母块懒加载，不再把整库对象留在内存。
         var generation = ++_azGeneration;
         var index = await _api!.GetAsync<IndexResponse>("index");
-        if (generation != _azGeneration || _viewMode != "songs") return;
+        if (generation != _azGeneration || _viewMode != "songs") return null;
         var byLetter = index.Blocks
             .GroupBy(b => b.Letter)
             .ToDictionary(g => g.Key, g => g.First());
@@ -1829,15 +1839,16 @@ public sealed partial class MainWindow : Window
         _azActive = null;
         AzRail.ItemsSource = _azLetters;
         var first = letters.FirstOrDefault(l => l.Count > 0);
-        if (first is not null) await LoadAzLetterAsync(first, generation);
+        if (first is not null && !await LoadAzLetterAsync(first, generation)) return null;
+        return generation;
     }
 
-    private async Task LoadAzLetterAsync(AzLetter letter, int? generation = null)
+    private async Task<bool> LoadAzLetterAsync(AzLetter letter, int? generation = null)
     {
         var request = generation ?? ++_azGeneration;
         var tracks = await LoadAllTracksAsync(
             $"tracks?order=az&letter={Uri.EscapeDataString(letter.Letter)}");
-        if (request != _azGeneration || _viewMode != "songs") return;
+        if (request != _azGeneration || _viewMode != "songs") return false;
         _azTracks = tracks;
         _subPrefix = $"A–Z · {letter.Letter} · ";
         SetAzActive(letter);
@@ -1847,6 +1858,7 @@ public sealed partial class MainWindow : Window
             if (_view.Count > 0)
                 TrackList.ScrollIntoView(_view[0], ScrollIntoViewAlignment.Leading);
         }
+        return true;
     }
 
     private async void AzLetter_Click(object sender, RoutedEventArgs e)
@@ -1855,8 +1867,7 @@ public sealed partial class MainWindow : Window
         if (letter.Count <= 0 || ReferenceEquals(_azActive, letter)) return;
         try
         {
-            await LoadAzLetterAsync(letter);
-            ShowAzBubble(letter.Letter);
+            if (await LoadAzLetterAsync(letter)) ShowAzBubble(letter.Letter);
         }
         catch (Exception ex)
         {

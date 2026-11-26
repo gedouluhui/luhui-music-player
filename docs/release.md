@@ -38,4 +38,4 @@ python tools/diagnostic_bundle.py --output diag.zip
 
 ## 回滚
 
-便携更新由进程外助手先校验 ZIP 与分离签名清单，解压到同卷暂存目录，再原子替换应用目录；第二步失败时自动把上一版本移回。成功后保留 `install.rollback-*` 副本供人工恢复，并把结果写入 `updates/*.result.json`。数据库升级前自动在线备份，恢复前执行 integrity check。主程序未在 30 秒内退出、助手启动失败或目录仍被占用时，更新安全失败并保留旧版本，不会半写。
+便携更新由进程外助手先校验 ZIP 与分离签名清单，解压到同卷暂存目录，再原子替换应用目录；第二步失败时自动把上一版本移回。成功后保留 `install.rollback-*` 副本供人工恢复，并把结果写入 `updates/*.result.json`。数据库升级前自动在线备份，恢复前执行 integrity check。主程序未在 30 秒内退出、助手启动失败或目录仍被占用时，更新安全失败并保留旧版本，不会半写。新版本已替换但重启失败时，助手自动恢复旧目录，并分别记录 applied、relaunched 与 rolled_back，避免把已提交的更新误报为未应用。
