@@ -741,7 +741,7 @@ class Handler(BaseHTTPRequestHandler):
                 bool(body.get("force")),
             ))
         if path == "/api/purge":
-            return self._json({"ok": True, "removed": db.purge_missing()})
+            return self._json({"ok": True, "removed": scanner.purge_missing_safe()})
         if path == "/api/excludes/add":
             r = db.add_blacklist(str(body.get("path") or "").strip().strip('"'))
             return self._json(r, 200 if r.get("ok") else 400)

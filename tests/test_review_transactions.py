@@ -130,6 +130,38 @@ class TestPurgeTransactions(_DatabaseCase):
         self.assertEqual(db.purge_missing(), 0)
         self.assertEqual(snapshot(self.connection), before)
 
+    def test_safe_purge_waits_for_scan_and_preserves_restored_track(self):
+        self.seed(1)
+        known = scanner._known_index()
+        key = str(Path(self.paths[0])).lower()
+        mtime, size, _ = known[key]
+        started = threading.Event()
+        removed = []
+
+        def purge():
+            started.set()
+            removed.append(scanner.purge_missing_safe())
+
+        with scanner._SCAN_DATA_LOCK:
+            worker = threading.Thread(target=purge, daemon=True)
+            worker.start()
+            self.assertTrue(started.wait(2))
+            path = Path(self.paths[0])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x" * int(size))
+            os.utime(path, (mtime, mtime))
+            grand = {"added": 0, "updated": 0, "removed": 0, "skipped": 0}
+            scanner._ingest(self.lib, [str(path)], known, False, grand, False)
+            scanner._reconcile(self.lib, [str(path)], grand)
+        worker.join(5)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(removed, [0])
+        row = db.query_one("SELECT id, missing FROM tracks WHERE path = ?", (str(path),))
+        self.assertIsNotNone(row, "safe purge deleted a track restored by the active scan")
+        self.assertEqual(row["missing"], 0)
+        self.assertEqual(db.stats()["favorites"], 1)
+
     def test_scanner_handoff_after_id_selection_never_loses_live_refs(self):
         self.seed(1)
         before = snapshot(self.connection)

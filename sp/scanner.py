@@ -5,6 +5,7 @@ so re-scanning a 5k-track library takes well under a second.
 """
 from __future__ import annotations
 
+import functools
 import os
 import threading
 import time
@@ -30,6 +31,10 @@ _STATE_LOCK = threading.Lock()
 # 就是这么被抢跑的：等扫描返回后失效条目还没标记，一秒后 purge 却删掉了它）。
 # 用一把专门的锁把「判断 + 启动」合成一个原子动作，线程跑完再放开。
 _SCAN_LOCK = threading.Lock()
+# scan_async() 用 _SCAN_LOCK 守住“同时只准一个扫描”的准入；实际扫描与
+# purge_missing_safe() 再用这把可重入锁守住同一份文件清单，避免直接调用
+# scan_library() 的测试/内部路径绕过串行化。
+_SCAN_DATA_LOCK = threading.RLock()
 STATE: Dict[str, Any] = {
     "running": False, "phase": "idle", "total": 0, "done": 0, "current": "",
     "added": 0, "updated": 0, "removed": 0, "skipped": 0, "excluded": 0, "errors": [],
@@ -128,6 +133,15 @@ def walk_audio(root: str, max_files: int = 200_000,
     return found, complete
 
 
+def _scan_data_locked(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _SCAN_DATA_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+@_scan_data_locked
 def scan_library(library_id: Optional[int] = None, include_unsupported: bool = False,
                  force: bool = False) -> Dict[str, Any]:
     """Blocking scan. Call through scan_async() from HTTP handlers."""
@@ -302,6 +316,16 @@ def scan_async(library_id: Optional[int] = None, include_unsupported: bool = Fal
         _SCAN_LOCK.release()
         raise
     return {"ok": True, "started": True}
+
+
+def purge_missing_safe() -> int:
+    """清理失效曲目，但与任何扫描互斥。
+
+    扫描持锁期间，失效标记与复活都在同一文件清单代际内完成；清理等扫描结束后
+    再冻结 ID，避免“快照后删行 → 文件回来 → 增量扫描跳过 → 引用永久丢失”。
+    """
+    with _SCAN_DATA_LOCK:
+        return db.purge_missing()
 
 
 def quick_stats() -> Dict[str, Any]:

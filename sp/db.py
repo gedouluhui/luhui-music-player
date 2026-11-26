@@ -460,11 +460,20 @@ def purge_missing() -> int:
             for i in range(0, len(ids), _SQL_CHUNK):
                 chunk = ids[i:i + _SQL_CHUNK]
                 ph = ",".join("?" * len(chunk))
+                rows = c.execute(
+                    f"SELECT id, path FROM tracks WHERE id IN ({ph})", chunk).fetchall()
+                # 文件在“冻结 ID → 真正删除”之间回来时，保留整行和全部引用。
+                # 多数失效曲目路径确实不存在，因此正常清理仍按整块执行。
+                deletable = [int(r["id"]) for r in rows
+                             if not os.path.isfile(str(r["path"] or ""))]
+                if not deletable:
+                    continue
+                ph = ",".join("?" * len(deletable))
                 # 不调用 batch/write：它们会提前提交，拆开引用和曲目的删除。
                 for table in ("playlist_items", "favorites", "plays"):
-                    c.execute(f"DELETE FROM {table} WHERE track_id IN ({ph})", chunk)
+                    c.execute(f"DELETE FROM {table} WHERE track_id IN ({ph})", deletable)
                 removed += c.execute(
-                    f"DELETE FROM tracks WHERE id IN ({ph})", chunk).rowcount
+                    f"DELETE FROM tracks WHERE id IN ({ph})", deletable).rowcount
             c.commit()
         except Exception:
             c.rollback()
