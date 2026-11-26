@@ -42,6 +42,7 @@ namespace SaltPlayer.Native.Models
         public bool Gapless { get; set; } = true;
         public double CrossfadeSec { get; set; }
     }
+    public sealed record UpdateInfo(string PackagePath, string Sha256, bool AllowUnsigned = false);
     public sealed class TracksResponse
     {
         [JsonPropertyName("ok")] public bool Ok { get; set; }
@@ -57,7 +58,7 @@ namespace SaltPlayer.Native.Models
         public string? Context { get; set; }
         public double Position { get; set; }
     }
-    public sealed class OkResponse { public bool Ok { get; set; } }
+    public sealed class OkResponse { [JsonPropertyName("ok")] public bool Ok { get; set; } }
     public sealed class FavoriteResponse { public bool Favorite { get; set; } }
 }
 namespace SaltPlayer.Native.Services

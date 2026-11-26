@@ -25,7 +25,16 @@ public sealed class BackendService : IDisposable
     public string ApiToken { get; private set; } = "";
     public bool Owned { get; private set; }
     public string? LastError { get; private set; }
-    public string LogPath { get; } = Path.Combine(Path.GetTempPath(), "SaltPlayer.Native", "backend.log");
+    public string LogPath { get; } = DefaultLogPath();
+
+    private static string DefaultLogPath()
+    {
+        var root = Environment.GetEnvironmentVariable("SALTPLAYER_DATA");
+        if (string.IsNullOrWhiteSpace(root))
+            root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SaltPlayerPro");
+        return Path.Combine(root, "logs", "backend.log");
+    }
     public string? BackendRoot { get; private set; }
     public string? PythonPath { get; private set; }
 

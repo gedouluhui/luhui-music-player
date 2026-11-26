@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import backup, db, lyrics as lrc, metadata, playback, scanner
+from . import backup, db, lyrics as lrc, metadata, playback, scanner, update
 from . import audioplay, downmix
 from .protocol import protocol_manifest
 from .textidx import pinyin_initial
@@ -482,7 +482,7 @@ def resolve_audio_device(devices: List[Dict[str, Any]], device_id: Optional[str]
 class Handler(BaseHTTPRequestHandler):
     # Server 头只能按 latin-1 编码；中文品牌名写进去会让 send_response 直接抛
     # UnicodeEncodeError，连 500 都发不出去。这里固定用 ASCII 产品标识。
-    server_version = "LuHuiMusicPlayer/1.0"
+    server_version = "LuHuiMusicPlayer/1.1"
     protocol_version = "HTTP/1.1"
 
     # ------------------------------------------------------------- plumbing
@@ -789,6 +789,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 corrupt = backup.restore_backup(str(body.get("path") or ""))
                 return self._json({"ok": True, "corrupt_copy": str(corrupt)})
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+        if path == "/api/update/stage":
+            try:
+                staged = update.stage_update(str(body.get("path") or ""),
+                    str(body.get("sha256") or ""),
+                    allow_unsigned=bool(body.get("allow_unsigned", False)))
+                return self._json({"ok": True, "path": str(staged)})
             except Exception as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
         if path == "/api/library/pick":
@@ -1901,7 +1909,7 @@ def _version() -> str:
         from . import __version__
         return __version__
     except Exception:
-        return "1.0"
+        return "1.1"
 
 
 def find_free_port() -> int:

@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Run reproducible CI gates with explicit per-kind logs."""
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_DOCS = ("README.md", "CHANGELOG.md", "docs/architecture.md", "docs/audio.md",
+                 "docs/testing.md", "docs/accessibility.md", "docs/release.md")
+
+
+def run(name: str, command: list[str], env: dict[str, str], cwd: Path = ROOT) -> bool:
+    print(f"[{name}] $ {' '.join(command)}", flush=True)
+    result = subprocess.run(command, cwd=cwd, env=env, text=True, encoding="utf-8",
+                            errors="replace")
+    print(f"[{name}] rc={result.returncode}", flush=True)
+    return result.returncode == 0
+
+
+def docs_gate() -> bool:
+    missing = [name for name in REQUIRED_DOCS if not (ROOT / name).is_file()]
+    if missing:
+        print("missing docs: " + ", ".join(missing), flush=True)
+        return False
+    print("docs present", flush=True)
+    return True
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kinds", default="static,unit,contracts,audio,lyrics,sbom,docs")
+    parser.add_argument("--dotnet", default="dotnet")
+    args = parser.parse_args()
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
+               DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1")
+    with tempfile.TemporaryDirectory(prefix="salt-ci-") as folder:
+        env["SALTPLAYER_DATA"] = str(Path(folder) / "data")
+        kinds = [kind.strip() for kind in args.kinds.split(",") if kind.strip()]
+        for kind in kinds:
+            if kind == "static":
+                ok = run(kind, [sys.executable, "-m", "compileall", "-q", "sp", "salt_player.py",
+                                "tools", "tests"], env)
+            elif kind == "unit":
+                ok = run(kind, [sys.executable, "-m", "unittest", "discover", "-s", "tests",
+                                "-p", "test_*.py"], env)
+            elif kind == "contracts":
+                ok = run(kind, [sys.executable, "tests/run_native_contracts.py", "--dotnet",
+                                args.dotnet, "--output", str(Path(folder) / "contracts")], env)
+            elif kind == "audio":
+                ok = run(kind, [sys.executable, "tools/test_audioplay.py"], env)
+            elif kind == "lyrics":
+                ok = run(kind, [sys.executable, "tools/test_lyrics.py"], env)
+            elif kind == "sbom":
+                ok = run(kind, [sys.executable, "tools/generate_sbom.py", "--check"], env)
+            elif kind == "docs":
+                ok = docs_gate()
+            elif kind == "ui":
+                project = "native/SaltPlayer.Native/SaltPlayer.Native.csproj"
+                ok = run(kind, [args.dotnet, "build", project, "-c", "Release", "-p:Platform=x64",
+                                "-v", "minimal"], env)
+                if ok:
+                    ok = run(kind, [sys.executable, "tools/gen_demo.py"], env)
+                if ok:
+                    exe = ROOT / "native/SaltPlayer.Native/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/LuHuiMusic.exe"
+                    ok = run(kind, [sys.executable, "native/run_native_hidden.py", str(exe)], env)
+            else:
+                print(f"unknown kind: {kind}", flush=True)
+                return 2
+            if not ok:
+                return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

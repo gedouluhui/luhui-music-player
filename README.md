@@ -32,8 +32,9 @@
   SQLite 与非原生引擎的播放控制。窗口与后端在同一台机器上，没有账号与云端。
 - **WASAPI 输出**：共享或独占；独占模式绕过系统混音器，可跟随源采样率做逐位直通，
   24 位源落进 16 位容器时才启用 TPDF 抖动。设备能力与是否真的 bit-perfect 由引擎逐项计算。
-- **十段均衡器 / 响度均衡 / 左右平衡 / 淡入 / 0.5–2× 变速**，原生档在服务端 DSP，
+- **十段均衡器 / 响度均衡 / ReplayGain / 左右平衡 / 淡入 / 0.5–2× 变速**，原生档在服务端 DSP，
   浏览器档走 WebAudio。
+- **原生 gapless 与 0–20 秒交叉淡化**：提前解码下一首头部，切歌不靠整页刷新。
 - **曲库**：增量扫描、专辑/艺术家/文件夹/流派、A–Z 拼音快跳、搜索、收藏、歌单、队列。
 - **歌词**：内嵌歌词、同名 `.lrc`、手动挂载；`[offset:]`、一行多时间标签、双语第二行；
   歌词页、播放条滚动歌词、全屏歌词、置顶桌面歌词小窗。
@@ -54,12 +55,12 @@
 ```bat
 git clone https://github.com/gedouluhui/luhui-music-player.git
 cd luhui-music-player
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.lock
 ```
 
 ### 方式一：原生外壳（推荐）
 
-需要 .NET SDK 8 与 Windows App SDK（NuGet 自动还原）：
+需要 .NET SDK 10 与 Windows App SDK（NuGet 自动还原）：
 
 ```bat
 dotnet build native\SaltPlayer.Native\SaltPlayer.Native.csproj -c Release -p:Platform=x64
@@ -100,7 +101,8 @@ PyQt5 + QtWebEngine 的旧外壳仍保留，方便在 Chromium 87 内核下调�
 ├─ library.sqlite3      曲库、歌单、收藏、播放记录
 ├─ settings.json        外观/播放/音频设备等设置
 ├─ server.port          当前后端监听的端口
-└─ crash.log            出过错才有的日志
+├─ logs/                原生与后端轮转日志
+└─ backups/             SQLite 在线备份
 ```
 
 目录名沿用旧标识 `SaltPlayerPro`，**升级不会迁移或清空已有曲库**。
@@ -134,6 +136,7 @@ tools/                      示例曲库生成器与离线自检
 python tools\gen_demo.py       :: 重新生成 示例曲库（8 首全合成音频 + LRC + 封面）
 python tools\test_lyrics.py    :: LRC 解析检查（读 示例曲库）
 python tools\test_audioplay.py :: 原生引擎离线自检（DSP/环形缓冲/seek/独占协商；不开设备）
+python tools\run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs :: 完整门禁
 ```
 
 `test_audioplay.py` 会优先用曲库里的 FLAC/WAV；没有库时用临时生成的 WAV 夹具，
@@ -163,10 +166,19 @@ python native\run_native_hidden.py path\to\LuHuiMusic.exe
 FFmpeg 二进制不随本仓库提交：`imageio-ffmpeg` 在安装时提供运行时构建，
 其许可取决于具体构建（LGPL 2.1+ 或 GPL 2+）。
 
+## 文档
+
+- [架构](docs/architecture.md)
+- [音频](docs/audio.md)
+- [测试](docs/testing.md)
+- [无障碍](docs/accessibility.md)
+- [发布](docs/release.md)
+- [变更日志](CHANGELOG.md)
+
 ## 反馈
 
 提 [Issue](../../issues) 时请附：Windows 版本、播放器版本（或 commit）、声卡/驱动型号、
-是否开了独占模式，以及 `%LOCALAPPDATA%\SaltPlayerPro\crash.log`（出过错才有）。
+是否开了独占模式，以及 `%LOCALAPPDATA%\SaltPlayerPro\logs\` 下的最近日志。
 
 ---
 

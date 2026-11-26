@@ -418,6 +418,8 @@ public sealed class PurgeResponse
     [JsonPropertyName("removed")] public int Removed { get; set; }
 }
 
+public sealed record UpdateInfo(string PackagePath, string Sha256, bool AllowUnsigned = false);
+
 public sealed class BackupInfo
 {
     [JsonPropertyName("path")] public string Path { get; set; } = "";

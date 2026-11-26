@@ -1,0 +1,16 @@
+# LuHui Music Player test lock - Windows x64 / CPython 3.12-3.14
+-r requirements.lock
+PyQt5==5.15.10 \
+    --hash=sha256:501355f327e9a2c38db0428e1a236d25ebcb99304cd6e668c05d1188d514adec
+PyQt5-sip==12.13.0; python_version == "3.12" \
+    --hash=sha256:3a4498f3b1b15f43f5d12963accdce0fd652b0bcaae6baf8008663365827444c
+PyQt5-sip==12.20.1; python_version >= "3.13" \
+    --hash=sha256:fe8129359f904934bc1be1ef0be29bae96bb35bfc57fa6bb28b71f0cb918e47f \
+    --hash=sha256:6b086f44af4a01241f7941b846b05367385988a448608d28a97305aee8c43c36
+PyQt5-Qt5==5.15.2 \
+    --hash=sha256:750b78e4dba6bdf1607febedc08738e318ea09e9b10aea9ff0d73073f11f6962
+psutil==5.9.8 \
+    --hash=sha256:8db4c1b57507eef143a15a6884ca10f7c73876cdf5d51e713151c1236a0e68cf
+pywin32==307; python_version < "3.14" \
+    --hash=sha256:00d047992bb5dcf79f8b9b7c81f72e0130f9fe4b22df613f755ab1cc021d8347 \
+    --hash=sha256:576d09813eaf4c8168d0bfd66fb7cb3b15a61041cf41598c2db4a4583bf832d2

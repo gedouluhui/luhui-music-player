@@ -228,6 +228,17 @@ Test("library catalog loads cursor pages without materializing the full library"
         "cursor pages overlapped or skipped");
 });
 
+Test("update service stages only through the guarded backend API", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    var service = new SaltPlayer.Native.Services.UpdateService(api);
+    var ok = service.CheckAndApplyAsync(new SaltPlayer.Native.Models.UpdateInfo(
+        "C:/updates/app.zip", new string('a', 64), false)).GetAwaiter().GetResult();
+    Check(ok, "update staging failed");
+    Check(api.Calls.Any(c => c.Path == "update/stage" && c.Payload.Contains("app.zip")),
+        "guarded update endpoint not called");
+});
+
 string? ProtocolError(string json)
 {
     var type = typeof(NativeState).Assembly.GetType("SaltPlayer.Native.Models.ApiProtocol");

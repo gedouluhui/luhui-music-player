@@ -20,8 +20,11 @@ _salt_rename_backup_*/
 tools/shots/
 tools/.desk_claim
 
-# ---- tools/ 只发布三支离线自检，其余本机探针不入库 ----
+# ---- tools/ 只发布可复现自检与发布工具，其余本机探针不入库 ----
 tools/*
 !tools/gen_demo.py
 !tools/test_lyrics.py
 !tools/test_audioplay.py
+!tools/generate_sbom.py
+!tools/diagnostic_bundle.py
+!tools/run_ci.py

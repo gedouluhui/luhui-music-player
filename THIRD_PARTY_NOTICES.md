@@ -13,7 +13,7 @@ LuHui音乐播放器 以 **GNU General Public License v3.0** 发布（见 `LICEN
 | SciPy | 1.17.0 | BSD 3-Clause | EQ 双二阶滤波与重采样辅助。 |
 | mutagen | 1.48.1 | GPL 2.0-or-later | 标签/封面/内嵌歌词读取。 |
 | Pillow | 12.2.0 | MIT-CMU | 封面缩放与缓存。 |
-| PyAudioWPatch | 0.2.12.9 | MIT | WASAPI 共享/独占设备枚举与 PortAudio 回调。 |
+| PyAudioWPatch | 0.2.12.9 | Apache-2.0 | WASAPI 共享/独占设备枚举与 PortAudio 回调。 |
 | imageio-ffmpeg | 0.6.0 | BSD 2-Clause | 提供 FFmpeg 运行时，见下。 |
 
 ## 原生外壳
