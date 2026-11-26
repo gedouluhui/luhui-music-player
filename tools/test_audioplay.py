@@ -1479,6 +1479,8 @@ def _arm(e, rate=44100, ch=2, paused=False, ended=False, eof=False, priming=Fals
         e._sos, e._sos_state = None, None
         e._loudness = False
         e._fade_in_frames, e._fade_in_sec = 0, 0.0
+        e._internal_fade_used = False
+        e._strict_bit_perfect = False
         e._speakers, e._speakers_amount = False, 0.35
         e._cf_zi, e._cf_hist = None, None
         # 限幅器/下混余量也必须归零：它们是 play() 才设置的，_arm 不摆就会被上一条测试
@@ -2775,6 +2777,28 @@ def test_bit_perfect_knobs():
     e.stop()
 
 
+def test_strict_bit_perfect_skips_internal_fade():
+    """严格逐位模式必须连 8ms 内部淡入也不加。"""
+    e = audioplay.NativeEngine()
+    check("严格模式内部淡入帧数为 0", e._anti_click_frames(44100, True) == 0)
+    check("普通模式保留内部淡入", e._anti_click_frames(44100, False) > 0)
+
+
+def test_internal_fade_invalidates_bit_perfect():
+    """内部防爆音淡入也是样本处理，不能从 bit-perfect 判据里隐身。"""
+    e = audioplay.get()
+    e.stop()
+    try:
+        _arm(e)
+        with e._lock:
+            e._internal_fade_used = True
+        ok, why = _bp(e)
+        check("内部淡入历史使 bit-perfect 翻为 false",
+              ok is False and any("内部" in reason for reason in why), str(why))
+    finally:
+        e.stop()
+
+
 def test_spectrum_live_in_exclusive():
     """独占档下 self._stream 恒为 None —— 旧写法会让频谱**一直是一条直线**。
     这条尺给一对反向哨兵：同一份数据，_ex 在场要出数，_ex 不在场要全零。"""
@@ -3290,6 +3314,8 @@ def main():
     test_state_eof_view_does_not_preempt_pump()
     test_shared_stream_reuse()
     test_bit_perfect_knobs()
+    test_strict_bit_perfect_skips_internal_fade()
+    test_internal_fade_invalidates_bit_perfect()
     test_spectrum_live_in_exclusive()
     test_exclusive_mutation_is_caught()
     test_hidden_ffmpeg_window()

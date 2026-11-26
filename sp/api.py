@@ -83,6 +83,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     # 独占 = 绕过系统混音器，直接把样本交给声卡。开不开由用户点（它会锁住整机声音），
     # 而「是不是真 bit-perfect」由引擎逐条算，见 sp/audioplay.py:_bit_perfect_locked。
     "audio_exclusive": False,
+    "audio_strict_bit_perfect": True,
     "audio_target_rate": 0,          # -1=跟随源(逐位直通) 0=固定为设备混音率 否则重采样到该 Hz
     # 抖动的适用面**只有**「源比设备容器深」那一档（24 位源落进 16 位独占容器）：
     # 那条路必然量化，不加 TPDF 就是把量化误差锁成与信号相关的失真（听感上是「发闷/谐波硬」）。
@@ -1503,6 +1504,7 @@ class Handler(BaseHTTPRequestHandler):
                          exclusive_follow_source=of["exclusive_follow_source"],
                          speed=playback.clamp_rate(s.get("rate")),
                          source_peak=peak,
+                         strict_bit_perfect=bool(s.get("audio_strict_bit_perfect", True)),
                          **sf)
             if r.get("ok") is False:
                 # 「点了播放没声音」必须留下一条可查的原因。以前这条错误只回到前端，

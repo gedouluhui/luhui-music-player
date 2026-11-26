@@ -63,6 +63,7 @@ public sealed class SettingsDto
     [JsonPropertyName("close_to_tray")] public bool CloseToTray { get; set; } = true;
     [JsonPropertyName("audio_engine")] public string AudioEngine { get; set; } = "chromium";
     [JsonPropertyName("audio_exclusive")] public bool AudioExclusive { get; set; }
+    [JsonPropertyName("audio_strict_bit_perfect")] public bool AudioStrictBitPerfect { get; set; } = true;
     [JsonPropertyName("audio_device")] public int? AudioDevice { get; set; }
     [JsonPropertyName("audio_target_rate")] public int AudioTargetRate { get; set; }
     [JsonPropertyName("audio_balance")] public double AudioBalance { get; set; }

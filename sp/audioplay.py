@@ -335,6 +335,7 @@ def atempo_filter(factors: List[float]) -> str:
 RESAMPLE_TAPS = 256
 RESAMPLE_PHASES = 24
 RESAMPLE_CUTOFF = 0.98
+ANTI_CLICK_SECONDS = 0.008
 
 
 def resample_filter(rate: int) -> str:
@@ -525,6 +526,8 @@ class NativeEngine:
         # 抖动开关（设置里 audio_dither）：只在「确实要量化」那一档生效，见 _negotiate_exclusive。
         self._dither_enabled = True
         self._fade_in_sec = 0.0
+        self._internal_fade_used = False
+        self._strict_bit_perfect = False
 
     # -------------------------------------------------------------- 能力探测
     @staticmethod
@@ -757,6 +760,7 @@ class NativeEngine:
         x = x * self._gain
         # 淡入：起播头 fade_in_frames 帧线性爬升
         if self._fade_in_frames > 0:
+            self._internal_fade_used = True
             n = min(self._fade_in_frames, x.shape[0])
             ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
             x = x.copy()
@@ -1161,7 +1165,14 @@ class NativeEngine:
                       "subtype", "period_hns")
     # 防爆音淡入/淡出的最短时长：短到听不出（8ms），长到足以把阶跃抹平。起播淡入取
     # 「用户偏好」与它的较大值；放流前的淡出固定收一个设备周期（约 10ms）到 0。
-    _ANTI_CLICK_S = 0.008
+    _ANTI_CLICK_S = ANTI_CLICK_SECONDS
+
+    @staticmethod
+    def _anti_click_frames(rate: int, strict_bit_perfect: bool) -> int:
+        """严格逐位模式不加任何内部淡入；普通模式保留 8ms 防爆音。"""
+        if strict_bit_perfect:
+            return 0
+        return int(ANTI_CLICK_SECONDS * max(1, int(rate)))
 
     def _exclusive_loop(self, my_stop: threading.Event) -> None:
         """泵的**外壳**：进去建流、出来放流，都排在同一根线程上。
@@ -1831,7 +1842,8 @@ class NativeEngine:
              exclusive_rate: int = 0, exclusive_follow_source: bool = True,
              shared_device_index: Optional[int] = None,
              source_bits: int = 0, source_rate: int = 0,
-             source_ch: int = 0, source_peak: Optional[float] = None) -> Dict[str, Any]:
+             source_ch: int = 0, source_peak: Optional[float] = None,
+             strict_bit_perfect: bool = False) -> Dict[str, Any]:
         note = ""
         _trace("play-enter", file=os.path.basename(path), pos=float(pos),
                req_rate=rate, exclusive=exclusive, ex_req=exclusive_rate,
@@ -1913,11 +1925,14 @@ class NativeEngine:
             self._spec_pos = 0; self._spec[:] = 0
             self._sos_state = None; self._agc_peak = 0.0
             self._cf_zi = None; self._cf_hist = None   # 新一段从零起，不把上一首的尾巴带进来
+            self._internal_fade_used = False
+            self._strict_bit_perfect = bool(strict_bit_perfect)
             # 防爆音淡入地板：configure 刚按用户偏好（常为 0）设过 _fade_in_frames，这里再
             # 兜一段极短爬升，免得 priming 静音结束后第一帧硬跳到非零样本放出一声爆音。
             # 取较大值 ⇒ 用户开了更长的可听淡入时仍以用户为准。
-            self._fade_in_frames = max(self._fade_in_frames,
-                                       int(self._ANTI_CLICK_S * max(1, ex_rate)))
+            self._fade_in_frames = max(
+                self._fade_in_frames,
+                self._anti_click_frames(ex_rate, self._strict_bit_perfect))
             if reuse:
                 # 流不重开：让泵/回调在下一拍先把上一首的尾巴收到 0。这里**不许清**
                 # _last_out/_last_tail —— 淡出要从那一帧/那段波形起收，清了就变成
@@ -2155,8 +2170,9 @@ class NativeEngine:
             self._arm_priming()
             rate, ch, path = self._rate, self._ch, self._path
             # seek 后同样是「priming 静音 → 新位置首样本」的阶跃，兜一段淡入地板防爆音。
-            self._fade_in_frames = max(self._fade_in_frames,
-                                       int(self._ANTI_CLICK_S * max(1, rate)))
+            self._fade_in_frames = max(
+                self._fade_in_frames,
+                self._anti_click_frames(rate, self._strict_bit_perfect))
         self._reader = threading.Thread(target=self._reader_loop,
                                         args=(path, pos, rate, ch, self._speed, gen),
                                         daemon=True, name="salt-native-decode")
@@ -2294,6 +2310,8 @@ class NativeEngine:
             reasons.append("虚拟扬声器（交叉馈电）开着")
         if self._fade_in_sec > 0:
             reasons.append("起播淡入 %.1fs" % self._fade_in_sec)
+        if self._internal_fade_used:
+            reasons.append("内部防爆音淡入已处理样本")
         if abs((self._atempo or 1.0) - 1.0) > 1e-9:
             reasons.append("倍速 %.2f×" % (self._atempo or 1.0))
         if p.get("device_bit_perfect") is not True:
