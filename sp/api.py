@@ -9,6 +9,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import re
@@ -82,6 +83,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     #   native 档才有：独占/高解析直通、服务端均衡器/响度/平衡、目标采样率档位。
     "audio_engine": "chromium",
     "audio_device": None,            # WASAPI 输出设备 index；None=系统默认
+    "audio_device_id": None,         # 稳定 endpoint ID；热插拔后优先按 ID 解析
     # 独占 = 绕过系统混音器，直接把样本交给声卡。开不开由用户点（它会锁住整机声音），
     # 而「是不是真 bit-perfect」由引擎逐条算，见 sp/audioplay.py:_bit_perfect_locked。
     "audio_exclusive": False,
@@ -95,6 +97,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "audio_balance": 0.0,            # -1..1 等功率声像
     "audio_loudness": False,         # 响度均衡（把峰值归一到 0.95 的软 AGC）
     "audio_fade_in": 0.0,            # 淡入秒数
+    "replaygain_mode": "off",       # off | track | album
+    "replaygain_preamp": 0.0,       # dB，叠加到曲轨/专辑增益
     # 虚拟扬声器（耳机交叉馈电）：对侧声道延迟 0.3 ms、700 Hz 低通后混入，模拟前方音箱。
     # 不是多声道 HRTF/卷积环绕；amount=0 时 DSP 分支不执行（开关开着也不动样本）。
     "audio_speakers": False,
@@ -457,6 +461,20 @@ def _az_order(w: List[str], v: List[Any], desc: bool = False) -> Dict[str, Any]:
         off += blk["count"]
     return {"ids": list(reversed(m["ids"])), "blocks": blocks}
 
+
+
+def resolve_audio_device(devices: List[Dict[str, Any]], device_id: Optional[str],
+                         legacy_index: Optional[int]) -> Optional[Dict[str, Any]]:
+    if device_id:
+        for device in devices:
+            if device.get("wasapi_id") == device_id:
+                return device
+    if legacy_index is not None:
+        for device in devices:
+            if device.get("index") == int(legacy_index):
+                return device
+    return next((d for d in devices if d.get("is_default")),
+                devices[0] if devices else None)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1453,12 +1471,8 @@ class Handler(BaseHTTPRequestHandler):
             devs = audioplay.get().devices()
         except Exception:
             devs = []
-        chosen = None
-        if dev_idx is not None:
-            chosen = next((d for d in devs if d["index"] == int(dev_idx)), None)
-        if chosen is None:
-            chosen = next((d for d in devs if d.get("is_default")),
-                          devs[0] if devs else None)
+        chosen = resolve_audio_device(devs, s.get("audio_device_id"), dev_idx)
+        dev_idx = chosen.get("index") if chosen is not None else None
         mix_rate = int(chosen["rate"]) if chosen and chosen.get("rate") else 44100
         target = int(s.get("audio_target_rate") or 0)
         # 三档语义（界面上就是那三个选项）：
@@ -1478,7 +1492,8 @@ class Handler(BaseHTTPRequestHandler):
                 "device_name": (chosen or {}).get("name", ""),
                 "target_rate": target}
 
-    def _native_dsp(self, s: Dict[str, Any]) -> Dict[str, Any]:
+    def _native_dsp(self, s: Dict[str, Any],
+                    replaygain_db: Optional[float] = None) -> Dict[str, Any]:
         """把设置里的音质参数摊成引擎 configure() 的关键字（均衡器关＝十段全 0＝不滤波）。"""
         gains = [float(x) for x in (s.get("eq_gains") or [0.0] * 10)][:10]
         if not s.get("eq_enabled"):
@@ -1489,7 +1504,7 @@ class Handler(BaseHTTPRequestHandler):
         # 这一处是不是真的生效，不靠注释自证：tools/silence_gate.py 那把尺在开任何会出声
         # 的断言之前，从**这个实例**读 state().gain（原生档）或元素 volume（浏览器档）判。
         silent = playback.forced_silence() or bool(s.get("muted"))
-        return {
+        out = {
             "volume": 0.0 if silent else float(s.get("volume", 0.8)),
             "balance": float(s.get("audio_balance", 0.0) or 0.0),
             "gains_db": gains,
@@ -1503,6 +1518,22 @@ class Handler(BaseHTTPRequestHandler):
             # 「改了没反应、再改一次才生效」那种解释不清的延迟。
             "dither": bool(s.get("audio_dither")),
         }
+        if replaygain_db is not None:
+            out["replaygain_db"] = float(replaygain_db)
+        return out
+
+    @staticmethod
+    def _replaygain_db(s: Dict[str, Any], track: Dict[str, Any]) -> float:
+        mode = str(s.get("replaygain_mode") or "off").lower()
+        if mode not in ("track", "album"):
+            return 0.0
+        gain = float(track.get(f"replaygain_{mode}_gain") or 0.0)
+        peak = float(track.get(f"replaygain_{mode}_peak") or 0.0)
+        preamp = float(s.get("replaygain_preamp") or 0.0)
+        gain += preamp
+        if peak > 0 and gain > 0:
+            gain = min(gain, 20.0 * math.log10(0.98 / peak))
+        return max(-24.0, min(24.0, gain))
 
     def _native_post(self, body: Dict[str, Any]) -> Dict[str, Any]:
         eng = audioplay.get()
@@ -1525,6 +1556,16 @@ class Handler(BaseHTTPRequestHandler):
             # 按文件名比会把控制动作发给错误的那一首（seek/暂停被吞或作用错对象）。
             if t is not None and (not cur or not _same_path(str(t["path"]), cur)):
                 return {"ok": True, "ignored": "track_mismatch", **eng.state()}
+        if action == "prepare_next":
+            tid = int(body.get("track_id") or 0)
+            track = db.get_track(tid)
+            if not track or track.get("missing") or not os.path.isfile(track["path"]):
+                return {"ok": False, "error": "下一首曲目不存在"}
+            of = self._native_out_format()
+            crossfade = max(0.0, min(20.0, float(s.get("crossfade_sec") or 0.0)))
+            seconds = max(0.75, crossfade + 0.25) if crossfade > 0 else 0.75
+            return eng.prepare_next(track["path"], seconds=seconds, rate=of["rate"],
+                                    ch=of["ch"], speed=playback.clamp_rate(s.get("rate")))
         if action == "play":
             tid = int(body.get("track_id") or 0)
             t = db.get_track(tid)
@@ -1533,7 +1574,8 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isfile(t["path"]):
                 return {"ok": False, "error": "文件不在：" + t["path"]}
             of = self._native_out_format()
-            eng.configure(rate=of["rate"], **self._native_dsp(s))
+            eng.configure(rate=of["rate"],
+                          **self._native_dsp(s, self._replaygain_db(s, t)))
             # speed 必须过服务端那把夹取（sp/playback.clamp_rate，和小窗外推同一把）：
             # 前端 applySettings 的 clamp 只管**元素**和**界面**，原生档出声的是这条 ffmpeg 流，
             # 以前这里直接把 settings.rate 原样递进去 —— 绕过界面塞 9 就真跑 9 倍，
@@ -1557,6 +1599,8 @@ class Handler(BaseHTTPRequestHandler):
                          speed=playback.clamp_rate(s.get("rate")),
                          source_peak=peak,
                          strict_bit_perfect=bool(s.get("audio_strict_bit_perfect", True)),
+                         crossfade_sec=float(s.get("crossfade_sec") or 0.0),
+                         use_prefetch=bool(s.get("gapless", True) or s.get("crossfade_sec")),
                          **sf)
             if r.get("ok") is False:
                 # 「点了播放没声音」必须留下一条可查的原因。以前这条错误只回到前端，

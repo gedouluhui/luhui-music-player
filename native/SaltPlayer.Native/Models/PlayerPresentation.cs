@@ -17,6 +17,9 @@ public static class PlayerPresentation
     public static bool AllowsGlobalShortcut(string key, bool editing, bool controlFocused, bool modified) =>
         !editing && !modified && key != "Delete" && (!controlFocused || key == "F1");
 
+    public static bool IsContextMenuKey(string key, bool shift) =>
+        key == "Menu" || (shift && key == "F10");
+
     public static string FormatDuration(double seconds)
     {
         if (!double.IsFinite(seconds) || seconds <= 0) return "0 分钟";

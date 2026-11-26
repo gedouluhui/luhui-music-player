@@ -922,6 +922,32 @@
                                     <Grid>
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="无缝播放" Style="{StaticResource TitleText}" />
+                                            <TextBlock Text="提前解码下一首头部，减少切歌空档" Style="{StaticResource CaptionText}" />
+                                        </StackPanel>
+                                        <ToggleSwitch x:Name="SetGapless" Grid.Column="1" Style="{StaticResource SettingToggleStyle}" Toggled="SetGapless_Toggled" />
+                                    </Grid>
+                                    <Grid x:Name="SetCrossfadeRow">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="交叉淡化" Style="{StaticResource TitleText}" />
+                                            <TextBlock Text="原生引擎下一首提前叠入 · 0 秒为关闭" Style="{StaticResource CaptionText}" />
+                                        </StackPanel>
+                                        <ComboBox x:Name="SetCrossfade" Grid.Column="1" Width="150" Height="34" FontSize="12.5"
+                                                  CornerRadius="10" SelectionChanged="SetCrossfade_Changed">
+                                            <ComboBoxItem Content="关闭" Tag="0" />
+                                            <ComboBoxItem Content="2 秒" Tag="2" />
+                                            <ComboBoxItem Content="4 秒" Tag="4" />
+                                            <ComboBoxItem Content="6 秒" Tag="6" />
+                                            <ComboBoxItem Content="8 秒" Tag="8" />
+                                            <ComboBoxItem Content="10 秒" Tag="10" />
+                                            <ComboBoxItem Content="15 秒" Tag="15" />
+                                            <ComboBoxItem Content="20 秒" Tag="20" />
+                                        </ComboBox>
+                                    </Grid>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
                                             <TextBlock Text="播放速度" Style="{StaticResource TitleText}" />
                                             <TextBlock x:Name="SetRateText" Text="1.00×" Style="{StaticResource CaptionText}" />
                                         </StackPanel>
@@ -979,6 +1005,36 @@
                                             <TextBlock Text="24 位源落 16 位容器时降低量化失真 · 下一首生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <ToggleSwitch x:Name="SetDither" Grid.Column="1" Style="{StaticResource SettingToggleStyle}" Toggled="SetDither_Toggled" />
+                                    </Grid>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="ReplayGain" Style="{StaticResource TitleText}" />
+                                            <TextBlock Text="按曲轨或专辑标签统一响度 · 下一首生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ComboBox x:Name="SetReplayGain" Grid.Column="1" Width="150" Height="34" FontSize="12.5"
+                                                  CornerRadius="10" SelectionChanged="SetReplayGain_Changed">
+                                            <ComboBoxItem Content="关闭" Tag="off" />
+                                            <ComboBoxItem Content="曲轨" Tag="track" />
+                                            <ComboBoxItem Content="专辑" Tag="album" />
+                                        </ComboBox>
+                                    </Grid>
+                                    <Grid x:Name="SetReplayGainPreampRow">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="ReplayGain 预增益" Style="{StaticResource TitleText}" />
+                                            <TextBlock x:Name="SetReplayGainPreampText" Text="0.0 dB" Style="{StaticResource CaptionText}" />
+                                        </StackPanel>
+                                        <Slider x:Name="SetReplayGainPreamp" Grid.Column="1" Width="200" Style="{StaticResource SettingSliderStyle}"
+                                                Minimum="-12" Maximum="12" StepFrequency="0.5" ValueChanged="SetReplayGainPreamp_Changed" />
+                                    </Grid>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="严格逐位直通" Style="{StaticResource TitleText}" />
+                                            <TextBlock Text="独占且无处理时关闭内部淡入 · 下一首生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ToggleSwitch x:Name="SetStrictBitPerfect" Grid.Column="1" Style="{StaticResource SettingToggleStyle}" Toggled="SetStrictBitPerfect_Toggled" />
                                     </Grid>
                                     <Grid>
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>

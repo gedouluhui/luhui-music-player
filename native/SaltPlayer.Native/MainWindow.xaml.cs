@@ -5,6 +5,7 @@ using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.Win32;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -92,6 +93,8 @@ public sealed partial class MainWindow : Window
     private int _lyricIndex = -1;
     private bool _lyricPlain;
     private bool _lyricOpen;
+    private bool _lyricsWasMaximized;
+    private RectInt32 _lyricsRestoreBounds;
     private bool _showTranslation = true;
     private bool _playbarLyric = true;
     private double _lyricOffset;
@@ -108,6 +111,8 @@ public sealed partial class MainWindow : Window
     private MediaSession? _media;
     private UISettings? _uiSettings;
     private string _theme = "dark";
+    private readonly DispatcherTimer _highContrastPoll = new() { Interval = TimeSpan.FromSeconds(2) };
+    private bool _lastHighContrast;
     private string _playbarLyricText = "";
     private RectInt32 _normalBounds;
     private bool _placementReady;
@@ -342,18 +347,28 @@ public sealed partial class MainWindow : Window
         var scale = GetDpiForWindow(hwnd) / 96.0;
         if (scale <= 0 || double.IsNaN(scale)) scale = 1.0;
 
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
         var width = (int)Math.Round(WindowWidth * scale);
         var height = (int)Math.Round(WindowHeight * scale);
+        if (area is not null)
+        {
+            width = Math.Min(width, area.WorkArea.Width);
+            height = Math.Min(height, area.WorkArea.Height);
+        }
         AppWindow.ResizeClient(new SizeInt32(width, height));
 
         // 布局的最小可用宽度是 960 DIP（侧栏 268 + 内容 672），再窄页头与播放条就无处可退。
+        // 工作区本身更窄时（例如 1024px @125%）不能让最小宽度反过来把窗口顶出屏幕。
         if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
-            presenter.PreferredMinimumWidth = (int)Math.Round(960 * scale);
-            presenter.PreferredMinimumHeight = (int)Math.Round(620 * scale);
+            presenter.PreferredMinimumWidth = area is null
+                ? (int)Math.Round(960 * scale)
+                : Math.Min((int)Math.Round(960 * scale), area.WorkArea.Width);
+            presenter.PreferredMinimumHeight = area is null
+                ? (int)Math.Round(620 * scale)
+                : Math.Min((int)Math.Round(620 * scale), area.WorkArea.Height);
         }
 
-        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
         if (area is not null)
         {
             var x = area.WorkArea.X + (area.WorkArea.Width - width) / 2;
@@ -405,6 +420,15 @@ public sealed partial class MainWindow : Window
         {
             _uiSettings = null;
         }
+        _lastHighContrast = ThemePalette.IsHighContrast();
+        _highContrastPoll.Tick += (_, _) =>
+        {
+            var current = ThemePalette.IsHighContrast();
+            if (current == _lastHighContrast) return;
+            _lastHighContrast = current;
+            ApplyTheme(_theme);
+        };
+        _highContrastPoll.Start();
     }
 
     private void ApplyTheme(string theme)
@@ -412,7 +436,9 @@ public sealed partial class MainWindow : Window
         _theme = theme is "light" or "system" ? theme : "dark";
         var light = _theme == "light" || (_theme == "system" && SystemPrefersLight());
         RootGrid.RequestedTheme = light ? ElementTheme.Light : ElementTheme.Dark;
-        ThemePalette.Apply(light);
+        var highContrast = ThemePalette.IsHighContrast();
+        ThemePalette.Apply(light, highContrast);
+        NoiseLayer.Visibility = highContrast ? Visibility.Collapsed : Visibility.Visible;
         NoiseLayer.Opacity = light ? 0.12 : 0.32;
         ApplyTitleBarColors(light);
         _mini?.ApplyTheme(light);
@@ -727,6 +753,17 @@ public sealed partial class MainWindow : Window
             if (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_SCENARIO") == "autoskip")
             {
                 await AutoskipScenarioAsync();
+            }
+            else if (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_SCENARIO") == "lyricsfullscreen")
+            {
+                if (_player is not null && _allTracks.Count > 0 && _player.Current is null)
+                    await _player.PlayFromAsync(_allTracks, 0, "audit");
+                await Task.Delay(300);
+                OpenLyrics();
+                await Task.Delay(500);
+                CloseLyrics();
+                await Task.Delay(500);
+                Trace($"lyrics fullscreen scenario final kind={AppWindow.Presenter.Kind} size={AppWindow.Size.Width}x{AppWindow.Size.Height}");
             }
 
             if (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_SHOT") is { Length: > 0 } shot)
@@ -2867,10 +2904,15 @@ public sealed partial class MainWindow : Window
     {
         if (sender is not FrameworkElement { DataContext: PlaylistInfo pl }) return;
         e.Handled = true;
+        OpenPlaylistMenu(pl, (FrameworkElement)sender, e.GetPosition((UIElement)sender));
+    }
+
+    private void OpenPlaylistMenu(PlaylistInfo playlist, FrameworkElement anchor, Point position)
+    {
         EnsurePlaylistMenu();
-        _menuPlaylist = pl;
-        _pmiPin!.Text = pl.Pinned != 0 ? "取消置顶" : "置顶";
-        _playlistMenu!.ShowAt((FrameworkElement)sender, new FlyoutShowOptions { Position = e.GetPosition((UIElement)sender) });
+        _menuPlaylist = playlist;
+        _pmiPin!.Text = playlist.Pinned != 0 ? "取消置顶" : "置顶";
+        _playlistMenu!.ShowAt(anchor, new FlyoutShowOptions { Position = position });
     }
 
     private async void PlaylistMenu_Click(object sender, RoutedEventArgs e)
@@ -3089,6 +3131,14 @@ public sealed partial class MainWindow : Window
     {
         if (!_ready || _player is null || e.Handled) return;
         var focused = FocusManager.GetFocusedElement(Content.XamlRoot);
+        var shift = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(
+            Windows.System.VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        if (PlayerPresentation.IsContextMenuKey(e.Key.ToString(), shift))
+        {
+            OpenContextMenuForFocused(focused);
+            e.Handled = true;
+            return;
+        }
         bool editing = false, controlFocused = false;
         for (var node = focused as DependencyObject; node is not null; node = VisualTreeHelper.GetParent(node))
         {
@@ -3165,9 +3215,6 @@ public sealed partial class MainWindow : Window
                 // OEM 键位：0xBF 同时是 "/" 和 "?"，靠 Shift 区分。
                 if ((int)e.Key == 0xBF)
                 {
-                    var shift = Microsoft.UI.Input.InputKeyboardSource
-                        .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift)
-                        .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
                     e.Handled = true;
                     if (shift) _ = ShowShortcutsAsync();
                     else
@@ -3198,6 +3245,32 @@ public sealed partial class MainWindow : Window
             "shuffle" => "播放模式：随机播放",
             _ => "播放模式：顺序播放",
         });
+    }
+
+    private static bool IsDescendantOf(DependencyObject node, DependencyObject ancestor)
+    {
+        for (var current = node; current is not null; current = VisualTreeHelper.GetParent(current))
+            if (ReferenceEquals(current, ancestor)) return true;
+        return false;
+    }
+
+    private void OpenContextMenuForFocused(object? focused)
+    {
+        for (var node = focused as DependencyObject; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is not FrameworkElement element) continue;
+            var position = new Point(element.ActualWidth / 2, element.ActualHeight / 2);
+            if (element.DataContext is Track track)
+            {
+                OpenTrackMenu(track, element, position, fromQueue: IsDescendantOf(element, QueueList));
+                return;
+            }
+            if (element.DataContext is PlaylistInfo playlist)
+            {
+                OpenPlaylistMenu(playlist, element, position);
+                return;
+            }
+        }
     }
 
     private async Task ShowShortcutsAsync()
@@ -3507,6 +3580,15 @@ public sealed partial class MainWindow : Window
     {
         if (_lyricOpen) return;
         _lyricOpen = true;
+        if (AppWindow.Presenter.Kind != AppWindowPresenterKind.FullScreen)
+        {
+            if (AppWindow.Presenter is OverlappedPresenter presenter)
+                _lyricsWasMaximized = presenter.State == OverlappedPresenterState.Maximized;
+            _lyricsRestoreBounds = new RectInt32(AppWindow.Position.X, AppWindow.Position.Y,
+                AppWindow.Size.Width, AppWindow.Size.Height);
+            AppWindow.SetPresenter(FullScreenPresenter.Create());
+            Trace($"lyrics fullscreen enter kind={AppWindow.Presenter.Kind} size={AppWindow.Size.Width}x{AppWindow.Size.Height}");
+        }
         LyricsButton.Foreground = _accentBrush;
         LyricsButton.Background = _accentSoftBrush;
         ToolTipService.SetToolTip(LyricsButton, "关闭歌词");
@@ -3536,6 +3618,16 @@ public sealed partial class MainWindow : Window
     {
         if (!_lyricOpen) return;
         _lyricOpen = false;
+        if (AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen)
+        {
+            AppWindow.SetPresenter(OverlappedPresenter.Create());
+            AppWindow.MoveAndResize(_lyricsRestoreBounds);
+            _normalBounds = _lyricsRestoreBounds;
+            if (_lyricsWasMaximized && AppWindow.Presenter is OverlappedPresenter presenter)
+                presenter.Maximize();
+            Trace($"lyrics fullscreen exit kind={AppWindow.Presenter.Kind} size={AppWindow.Size.Width}x{AppWindow.Size.Height}");
+        }
+        _lyricsWasMaximized = false;
         LyricsView.Visibility = Visibility.Collapsed;
         LyricsButton.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
         LyricsButton.Background = _transparentBrush;
@@ -3978,6 +4070,10 @@ public sealed partial class MainWindow : Window
             SetCloseToTray.IsOn = _set.CloseToTray;
             SetResume.IsOn = _set.ResumeOnStart;
             SelectByTag(SetPlayMode, string.IsNullOrWhiteSpace(_set.PlayMode) ? "list_loop" : _set.PlayMode);
+            SetGapless.IsOn = _set.Gapless;
+            SelectByTag(SetCrossfade, _set.CrossfadeSec.ToString("0.###"));
+            if (SetCrossfade.SelectedIndex < 0) SelectByTag(SetCrossfade, "0");
+            SetCrossfadeRow.Opacity = _set.Gapless ? 1 : 0.4;
             var rate = Math.Clamp(_set.Rate <= 0 ? 1 : _set.Rate, 0.5, 2);
             SetRate.Value = rate;
             SetRateText.Text = rate.ToString("0.00") + "×";
@@ -3992,7 +4088,10 @@ public sealed partial class MainWindow : Window
                     Tag = d.Index.ToString(),
                 });
             }
-            var devTag = _set.AudioDevice?.ToString() ?? "";
+            var selectedDevice = _devices.FirstOrDefault(d =>
+                !string.IsNullOrEmpty(_set.AudioDeviceId) && d.WasapiId == _set.AudioDeviceId)
+                ?? _devices.FirstOrDefault(d => d.Index == _set.AudioDevice);
+            var devTag = selectedDevice?.Index.ToString() ?? "";
             SelectByTag(SetDevice, devTag);
             if (SetDevice.SelectedIndex < 0) SetDevice.SelectedIndex = 0;
 
@@ -4002,6 +4101,12 @@ public sealed partial class MainWindow : Window
             SelectByTag(SetTargetRate, (_set.AudioTargetRate).ToString());
             if (SetTargetRate.SelectedIndex < 0) SetTargetRate.SelectedIndex = 0;
             SetDither.IsOn = _set.AudioDither;
+            SelectByTag(SetReplayGain, string.IsNullOrWhiteSpace(_set.ReplayGainMode) ? "off" : _set.ReplayGainMode);
+            if (SetReplayGain.SelectedIndex < 0) SelectByTag(SetReplayGain, "off");
+            SetReplayGainPreamp.Value = Math.Clamp(_set.ReplayGainPreamp, -12, 12);
+            SetReplayGainPreampText.Text = $"{_set.ReplayGainPreamp:0.0} dB";
+            SetReplayGainPreampRow.Opacity = _set.ReplayGainMode == "off" ? 0.4 : 1;
+            SetStrictBitPerfect.IsOn = _set.AudioStrictBitPerfect;
             SetLoudness.IsOn = _set.AudioLoudness;
             SetBalance.Value = Math.Clamp(_set.AudioBalance, -1, 1);
             SetBalanceText.Text = BalanceText(_set.AudioBalance);
@@ -4487,6 +4592,25 @@ public sealed partial class MainWindow : Window
         _ = _player.SetPlayModeAsync(tag);
     }
 
+    private void SetGapless_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        _set.Gapless = SetGapless.IsOn;
+        SetCrossfadeRow.Opacity = _set.Gapless ? 1 : 0.4;
+        _player?.ApplySettings(_set);
+        QueueSave("gapless", _set.Gapless);
+    }
+
+    private void SetCrossfade_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        var tag = ComboTag(SetCrossfade);
+        if (!double.TryParse(tag, out var seconds)) return;
+        _set.CrossfadeSec = Math.Clamp(seconds, 0, 20);
+        _player?.ApplySettings(_set);
+        QueueSave("crossfade_sec", _set.CrossfadeSec);
+    }
+
     private void SetRate_Changed(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_settingsPopulating) return;
@@ -4502,8 +4626,11 @@ public sealed partial class MainWindow : Window
         if (_settingsPopulating) return;
         var tag = ComboTag(SetDevice);
         int? dev = tag.Length == 0 ? null : int.Parse(tag);
+        var endpointId = _devices.FirstOrDefault(d => d.Index == dev)?.WasapiId;
         _set.AudioDevice = dev;
+        _set.AudioDeviceId = endpointId;
         QueueSave("audio_device", dev, restart: true);
+        QueueSave("audio_device_id", endpointId, restart: true);
     }
 
     private void SetExclusive_Toggled(object sender, RoutedEventArgs e)
@@ -4529,6 +4656,28 @@ public sealed partial class MainWindow : Window
     {
         if (_settingsPopulating) return;
         QueueSave("audio_dither", SetDither.IsOn, configure: true);
+    }
+
+    private void SetReplayGain_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        var mode = ComboTag(SetReplayGain);
+        if (string.IsNullOrEmpty(mode)) return;
+        SetReplayGainPreampRow.Opacity = mode == "off" ? 0.4 : 1;
+        QueueSave("replaygain_mode", mode);
+    }
+
+    private void SetReplayGainPreamp_Changed(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        SetReplayGainPreampText.Text = $"{e.NewValue:0.0} dB";
+        QueueSave("replaygain_preamp", e.NewValue);
+    }
+
+    private void SetStrictBitPerfect_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        QueueSave("audio_strict_bit_perfect", SetStrictBitPerfect.IsOn);
     }
 
     private void SetLoudness_Toggled(object sender, RoutedEventArgs e)

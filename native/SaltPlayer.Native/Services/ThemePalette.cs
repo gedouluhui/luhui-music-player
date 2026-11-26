@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.Win32;
 using Windows.UI;
 
 namespace SaltPlayer.Native.Services;
@@ -115,6 +116,57 @@ internal static class ThemePalette
         ["ToggleKnobStrokeBrush"] = "#24000000",
     };
 
+    private static readonly Dictionary<string, string> HighContrast = new()
+    {
+        ["TextPrimaryBrush"] = "#FFFFFF",
+        ["TextSecondaryBrush"] = "#FFFFFF",
+        ["TextTertiaryBrush"] = "#FFFFFF",
+        ["TextDisabledBrush"] = "#BFBFBF",
+        ["AccentBrush"] = "#00B7FF",
+        ["AccentStrongBrush"] = "#66D9FF",
+        ["AccentOnBrush"] = "#000000",
+        ["AccentSoftBrush"] = "#3300B7FF",
+        ["DangerBrush"] = "#FF6666",
+        ["HairlineBrush"] = "#FFFFFFFF",
+        ["HairlineStrongBrush"] = "#FFFFFFFF",
+        ["NavFgBrush"] = "#FFFFFF",
+        ["NavHoverBrush"] = "#33FFFFFF",
+        ["NavPressedBrush"] = "#66FFFFFF",
+        ["NavSelectedBrush"] = "#3300B7FF",
+        ["RowHoverBrush"] = "#33FFFFFF",
+        ["RowPressedBrush"] = "#66FFFFFF",
+        ["RowSelectedBrush"] = "#3300B7FF",
+        ["RowPlayingBrush"] = "#6600B7FF",
+        ["ControlFillBrush"] = "#FF000000",
+        ["ControlFillHoverBrush"] = "#FF222222",
+        ["ControlStrokeBrush"] = "#FFFFFFFF",
+        ["ControlBorderBrush"] = "#FFFFFFFF",
+        ["ScrimBrush"] = "#FF000000",
+        ["PanelFallbackBrush"] = "#000000",
+        ["ArtFrameBrush"] = "#FFFFFFFF",
+        ["ArtPlaceholderBrush"] = "#FF000000",
+        ["SidebarPanelBrush"] = "#FF000000",
+        ["BubbleBrush"] = "#FF000000",
+        ["LyricsSurfaceBrush"] = "#FF000000",
+        ["BootOverlayBrush"] = "#FF000000",
+        ["ToastBrush"] = "#FF000000",
+        ["PlayButtonBrush"] = "#00B7FF",
+        ["PlayButtonFgBrush"] = "#000000",
+        ["SliderTrackFill"] = "#FFFFFFFF",
+        ["SliderTrackFillPointerOver"] = "#FFFFFFFF",
+        ["SliderTrackFillPressed"] = "#FFFFFFFF",
+        ["SliderTrackValueFill"] = "#00B7FF",
+        ["SliderTrackValueFillPointerOver"] = "#66D9FF",
+        ["SliderTrackValueFillPressed"] = "#FFFFFF",
+        ["SliderThumbBackground"] = "#FFFFFF",
+        ["SliderThumbBackgroundPointerOver"] = "#00B7FF",
+        ["SliderThumbBackgroundPressed"] = "#FFFFFF",
+        ["ToggleTrackOffBrush"] = "#FF000000",
+        ["ToggleTrackOffStrokeBrush"] = "#FFFFFFFF",
+        ["ToggleKnobBrush"] = "#FFFFFF",
+        ["ToggleKnobStrokeBrush"] = "#FF000000",
+    };
+
     private static readonly Dictionary<string, string[]> DarkGradients = new()
     {
         ["WindowBackgroundBrush"] = new[] { "#0D1017", "#090B10", "#06070A" },
@@ -152,22 +204,54 @@ internal static class ThemePalette
         ["GlassRaisedBrush"] = ("#FFFFFF", 0.56, 0.92, "#F8FAFD"),
     };
 
-    public static void Apply(bool light)
+    private static readonly Dictionary<string, string[]> HighContrastGradients = new()
+    {
+        ["WindowBackgroundBrush"] = new[] { "#000000", "#000000", "#000000" },
+        ["GlassBorderBrush"] = new[] { "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF" },
+        ["GlassSheenBrush"] = new[] { "#00000000", "#00000000" },
+        ["HeroWashBrush"] = new[] { "#00000000", "#00000000", "#00000000" },
+        ["LyricWashBrush"] = new[] { "#00000000", "#00000000", "#00000000" },
+        ["WashABrush"] = new[] { "#00000000", "#00000000", "#00000000" },
+        ["WashBBrush"] = new[] { "#00000000", "#00000000", "#00000000" },
+        ["WashCBrush"] = new[] { "#00000000", "#00000000", "#00000000" },
+    };
+
+    private static readonly Dictionary<string, (string Tint, double Opacity, double Luminosity, string Fallback)> HighContrastAcrylic = new()
+    {
+        ["GlassBrush"] = ("#000000", 1.0, 0.0, "#000000"),
+        ["GlassRaisedBrush"] = ("#000000", 1.0, 0.0, "#000000"),
+    };
+
+    public static bool IsHighContrast()
+    {
+        try
+        {
+            return Registry.GetValue(
+                @"HKEY_CURRENT_USER\Control Panel\Accessibility\HighContrast",
+                "HighContrastOn", 0) is int value && value != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static void Apply(bool light, bool highContrast = false)
     {
         var res = Application.Current.Resources;
-        foreach (var (key, value) in light ? Light : Dark)
+        foreach (var (key, value) in highContrast ? HighContrast : (light ? Light : Dark))
         {
             if (res.TryGetValue(key, out var brush) && brush is SolidColorBrush solid)
                 solid.Color = Parse(value);
         }
-        foreach (var (key, values) in light ? LightGradients : DarkGradients)
+        foreach (var (key, values) in highContrast ? HighContrastGradients : (light ? LightGradients : DarkGradients))
         {
             if (!res.TryGetValue(key, out var brush) || brush is not GradientBrush gradient) continue;
             var stops = gradient.GradientStops;
             for (var i = 0; i < stops.Count && i < values.Length; i++)
                 stops[i].Color = Parse(values[i]);
         }
-        foreach (var (key, spec) in light ? LightAcrylic : DarkAcrylic)
+        foreach (var (key, spec) in highContrast ? HighContrastAcrylic : (light ? LightAcrylic : DarkAcrylic))
         {
             if (!res.TryGetValue(key, out var brush) || brush is not AcrylicBrush acrylic) continue;
             acrylic.TintColor = Parse(spec.Tint);

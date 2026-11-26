@@ -37,6 +37,26 @@ class ThemeContrastTests(unittest.TestCase):
                 self.assertEqual(grids[0].get("Padding"), "{TemplateBinding Padding}",
                                  "declaring Button.Padding is ineffective if the template ignores it")
 
+    def test_high_contrast_palette_is_opaque_and_high_contrast(self):
+        text = PALETTE.read_text(encoding="utf-8-sig")
+        marker = 'Dictionary<string, string> HighContrast = new()'
+        self.assertEqual(text.count(marker), 1)
+        body = text.split(marker, 1)[1].split("};", 1)[0]
+        colors = dict(re.findall(r'\["([^"]+)"\]\s*=\s*"(#[0-9a-fA-F]{6})"', body))
+        for fg, bg in (("TextPrimaryBrush", "PanelFallbackBrush"),
+                       ("TextSecondaryBrush", "PanelFallbackBrush"),
+                       ("AccentOnBrush", "AccentBrush")):
+            self.assertGreaterEqual(contrast(colors[fg], colors[bg]), 7.0)
+        self.assertIn('["GlassBrush"] = ("#000000", 1.0', text)
+
+    def test_custom_controls_keep_system_focus_visuals(self):
+        root = ET.parse(ROOT / "native/SaltPlayer.Native/App.xaml").getroot()
+        x = "{http://schemas.microsoft.com/winfx/2006/xaml}"
+        ui = "{http://schemas.microsoft.com/winfx/2006/xaml/presentation}"
+        for setter in root.iter(ui + "Setter"):
+            if setter.get("Property") == "UseSystemFocusVisuals":
+                self.assertNotEqual(setter.get("Value"), "False")
+
     def test_actual_opaque_text_palette_pairs(self):
         text = PALETTE.read_text(encoding="utf-8-sig")
         for theme in ("Dark", "Light"):

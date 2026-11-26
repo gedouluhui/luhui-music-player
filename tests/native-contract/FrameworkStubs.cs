@@ -39,6 +39,8 @@ namespace SaltPlayer.Native.Models
         public string PlayMode { get; set; } = "normal";
         public bool ResumeOnStart { get; set; }
         public long? LastTrack { get; set; }
+        public bool Gapless { get; set; } = true;
+        public double CrossfadeSec { get; set; }
     }
     public sealed class TracksResponse
     {

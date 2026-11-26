@@ -869,6 +869,19 @@ def _loaded_engine():
     return e, log
 
 
+def test_prepare_next_decodes_head_without_device():
+    e = audioplay.NativeEngine()
+    e.stop()
+    p = first_real_audio_path()
+    if not p:
+        check("预解码夹具存在", False, "no track")
+        return
+    r = e.prepare_next(p, seconds=0.25, rate=44100, ch=2, speed=1.0)
+    check("下一首预解码返回帧数", r.get("ok") is True and r.get("frames", 0) > 0, str(r))
+    check("预解码只缓存下一首，不开设备", e._prefetch_path == p and e._stream is None and e._ex is None,
+          "path=%s" % e._prefetch_path)
+
+
 def test_seek_eof_generation():
     """离线复现 2026-10-12 真机（一次性服务器 57922）量到的事故：拖一次进度条＝本曲播完。
 
@@ -1079,6 +1092,16 @@ def test_seek_preserves_pause():
           (m._paused is True and sm["playing"] is False) is False,
           "注坏后 paused=%s playing=%s —— 没翻红说明这条尺是空的" % (m._paused, sm["playing"]))
     m._stop_evt.set()
+
+
+def test_eq_rebuilds_at_actual_output_rate():
+    e = audioplay.NativeEngine()
+    e.configure(rate=48000, gains_db=[6, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    before = e._sos.copy()
+    e._rebuild_eq_for_rate(44100)
+    check("EQ 记录实际输出采样率", e._sos_rate == 44100, str(e._sos_rate))
+    check("换输出率后 EQ 系数真的重算", not np.allclose(before, e._sos),
+          "coefficients unchanged")
 
 
 def test_eq_echo():
@@ -1476,7 +1499,10 @@ def _arm(e, rate=44100, ch=2, paused=False, ended=False, eof=False, priming=Fals
         e._consumed = 0
         e._underruns = 0
         e._gain, e._balance = 1.0, 0.0
+        e._rg_gain_db = 0.0
         e._sos, e._sos_state = None, None
+        e._sos_rate = 0
+        e._eq_applied = False
         e._loudness = False
         e._fade_in_frames, e._fade_in_sec = 0, 0.0
         e._internal_fade_used = False
@@ -3273,8 +3299,10 @@ def main():
     except Exception:
         pass
     test_eq_matches_frontend()
+    test_eq_rebuilds_at_actual_output_rate()
     test_eq_echo()
     test_atempo_chain()
+    test_prepare_next_decodes_head_without_device()
     test_seek_eof_generation()
     test_seek_join_window_eof()
     test_feed_generation_gate()

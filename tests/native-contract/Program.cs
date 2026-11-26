@@ -185,6 +185,29 @@ Test("offline polling stops playback instead of leaving a frozen playing state",
     Check(player.LastError?.Contains("无响应") == true, "offline state was not surfaced");
 });
 
+Test("near track end prepares the next track for gapless playback", () =>
+{
+    var (player, api) = Service();
+    player.ApplySettings(new SaltPlayer.Native.Models.SettingsDto { Gapless = true, CrossfadeSec = 0 });
+    player.PlayFromAsync(new[] { new Track { Id=1, Duration=100 }, new Track { Id=2, Duration=100 } }, 0, "fixture").GetAwaiter().GetResult();
+    api.Handler = (_, path, _) => Task.FromResult(path == "native/state"
+        ? "{\"ok\":true,\"playing\":true,\"position\":9.4,\"duration\":10,\"ended\":false}" : GoodState);
+    Poll(player).GetAwaiter().GetResult();
+    Check(api.Calls.Any(c => c.Path == "native" && c.Payload.Contains("prepare_next")
+        && c.Payload.Contains("\"track_id\":2")), "next track was not prefetched");
+});
+
+Test("crossfade switches before natural end after prefetch", () =>
+{
+    var (player, api) = Service();
+    player.ApplySettings(new SaltPlayer.Native.Models.SettingsDto { Gapless = true, CrossfadeSec = 2 });
+    player.PlayFromAsync(new[] { new Track { Id=1, Duration=100 }, new Track { Id=2, Duration=100 } }, 0, "fixture").GetAwaiter().GetResult();
+    api.Handler = (_, path, _) => Task.FromResult(path == "native/state"
+        ? "{\"ok\":true,\"playing\":true,\"position\":98.5,\"duration\":100,\"ended\":false}" : GoodState);
+    Poll(player).GetAwaiter().GetResult();
+    Check(player.Current?.Id == 2 && player.IsPlaying, "crossfade did not advance to the prepared track");
+});
+
 Test("library catalog loads cursor pages without materializing the full library", () =>
 {
     var api = new SaltPlayer.Native.Services.ApiClient();
@@ -266,6 +289,12 @@ foreach (var key in new[] { "Delete", "Up", "Down", "Left", "Right", "Space", "N
         Check(!(bool)PresentationCall("AllowsGlobalShortcut", input, false, true, false), "stole control keyboard input"));
 }
 Test("Delete never clears queue globally", () => Check(!(bool)PresentationCall("AllowsGlobalShortcut","Delete",false,false,false), "destructive global shortcut"));
+Test("context menu keys are recognized without stealing normal keys", () =>
+{
+    Check((bool)PresentationCall("IsContextMenuKey", "Menu", false), "Menu key rejected");
+    Check((bool)PresentationCall("IsContextMenuKey", "F10", true), "Shift+F10 rejected");
+    Check(!(bool)PresentationCall("IsContextMenuKey", "F10", false), "bare F10 intercepted");
+});
 Test("unfocused transport keyboard remains available", () => Check((bool)PresentationCall("AllowsGlobalShortcut","Space",false,false,false), "transport shortcut lost"));
 Test("typing and modified shortcuts are not intercepted", () =>
 {

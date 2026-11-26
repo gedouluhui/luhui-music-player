@@ -65,10 +65,13 @@ public sealed class SettingsDto
     [JsonPropertyName("audio_exclusive")] public bool AudioExclusive { get; set; }
     [JsonPropertyName("audio_strict_bit_perfect")] public bool AudioStrictBitPerfect { get; set; } = true;
     [JsonPropertyName("audio_device")] public int? AudioDevice { get; set; }
+    [JsonPropertyName("audio_device_id")] public string? AudioDeviceId { get; set; }
     [JsonPropertyName("audio_target_rate")] public int AudioTargetRate { get; set; }
     [JsonPropertyName("audio_balance")] public double AudioBalance { get; set; }
     [JsonPropertyName("audio_loudness")] public bool AudioLoudness { get; set; }
     [JsonPropertyName("audio_fade_in")] public double AudioFadeIn { get; set; }
+    [JsonPropertyName("replaygain_mode")] public string ReplayGainMode { get; set; } = "off";
+    [JsonPropertyName("replaygain_preamp")] public double ReplayGainPreamp { get; set; }
     [JsonPropertyName("audio_speakers")] public bool AudioSpeakers { get; set; }
     [JsonPropertyName("audio_speakers_amount")] public double AudioSpeakersAmount { get; set; } = 0.35;
     [JsonPropertyName("audio_dither")] public bool AudioDither { get; set; } = true;
@@ -436,6 +439,7 @@ public sealed class AudioDevice
     [JsonPropertyName("rate")] public int Rate { get; set; }
     [JsonPropertyName("channels")] public int Channels { get; set; }
     [JsonPropertyName("is_default")] public bool IsDefault { get; set; }
+    [JsonPropertyName("wasapi_id")] public string? WasapiId { get; set; }
 }
 
 public sealed class DevicesResponse

@@ -564,6 +564,25 @@ def _read_easy(path: str) -> Dict[str, Any]:
             if v:
                 out[field] = v
                 break
+    # ReplayGain tags are case-sensitive in some containers and normalized in others.
+    lower_tags = {str(k).lower(): v for k, v in getattr(tags, "items", lambda: [])()}
+    for field, key in (("replaygain_track_gain", "replaygain_track_gain"),
+                       ("replaygain_track_peak", "replaygain_track_peak"),
+                       ("replaygain_album_gain", "replaygain_album_gain"),
+                       ("replaygain_album_peak", "replaygain_album_peak")):
+        value = lower_tags.get(key)
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else None
+        if value is None:
+            continue
+        match = re.search(r"[-+]?\d+(?:\.\d+)?", str(value))
+        if not match:
+            continue
+        number = float(match.group(0))
+        if field.endswith("gain"):
+            out[field] = max(-24.0, min(24.0, number))
+        elif number >= 0:
+            out[field] = number
     # embedded lyrics
     for k in ("lyrics", "LYRICS", "UNSYNCEDLYRICS", "uslt", "\xa9lyr"):
         try:
@@ -778,6 +797,10 @@ def read_track_metadata(path: str) -> Dict[str, Any]:
     # 位深：独占档那句 bit-perfect 的输入（0＝没量到，见 bit_depth_of 的说明）。
     # 老库里已入库的行是 0，由 sp/api.py 起播时那一次 lazy probe 补，不逼用户重扫。
     meta["bit_depth"] = int(tags.get("bit_depth") or 0)
+    for field in ("replaygain_track_gain", "replaygain_track_peak",
+                  "replaygain_album_gain", "replaygain_album_peak"):
+        if field in tags:
+            meta[field] = float(tags[field])
 
     # ---- artwork: embedded wins, then track-named image, then folder cover
     cover_file: Optional[str] = None

@@ -399,6 +399,11 @@ class NativeEngine:
         self._paused = True
         self._ffmpeg: Optional[subprocess.Popen] = None
         self._reader: Optional[threading.Thread] = None
+        self._prefetch_path = ""
+        self._prefetch_pcm: Optional[np.ndarray] = None
+        self._prefetch_rate = 0
+        self._prefetch_ch = 0
+        self._prefetch_speed = 1.0
         self._stream = None
         self._pa = None
         # 环形：deque[ (np.float32 (frames,ch)) ]，读线程塞、设备回调取
@@ -421,9 +426,11 @@ class NativeEngine:
         self._path = ""
         # DSP 状态
         self._gain = 0.8
-        self._balance = 0.0                  # -1..1，负=偏左
+        self._rg_gain_db = 0.0
+        self._balance = 0.0                  # -1..1；负=偏左
         self._sos = None
         self._sos_state = None
+        self._sos_rate = 0
         # 当前进引擎的那十条增益（dB）：只给 state() 回显用，不参与算声。
         # 为什么要留这份：均衡器在原生档是服务端 numpy 双二阶，前端 WebAudio 那条 _eqLive
         # 永远不会亮，面板/验收闸就没法回答「曲线到底进引擎了没有」。回显这份读数，
@@ -750,6 +757,9 @@ class NativeEngine:
             # 把直通侧压回 1/(1+g)：单声道内容（L=R）经过这一支时总增益不会涨，
             # 否则「开虚拟扬声器」会被听成「音量变大」，那是最容易骗过耳朵的假效果。
             x *= np.float32(1.0 / (1.0 + g))
+        # ReplayGain：曲轨/专辑增益与 preamp 已在 API 侧合并，这里只负责线性增益。
+        if abs(self._rg_gain_db) > 1e-9:
+            x = x * np.float32(10.0 ** (self._rg_gain_db / 20.0))
         # 响度均衡：追近期峰值往 target_peak 靠的软 AGC（限幅不外挂，靠增益缩放）
         if self._loudness:
             pk = float(np.max(np.abs(x))) if x.size else 0.0
@@ -1736,10 +1746,12 @@ class NativeEngine:
     # ------------------------------------------------------------ 控制
     def configure(self, *, volume=None, balance=None, gains_db=None, rate=None,
                   loudness=None, fade_in_sec=0.0, dither=None,
-                  speakers=None, speakers_amount=None) -> None:
+                  speakers=None, speakers_amount=None, replaygain_db=None) -> None:
         with self._lock:
             if volume is not None:
                 self._gain = float(max(0.0, min(1.0, volume)))
+            if replaygain_db is not None:
+                self._rg_gain_db = float(max(-24.0, min(24.0, replaygain_db)))
             if balance is not None:
                 self._balance = float(max(-1.0, min(1.0, balance)))
             if loudness is not None:
@@ -1761,12 +1773,22 @@ class NativeEngine:
             if gains_db is not None and rate:
                 self._sos = _sos_eq(list(gains_db), rate)
                 self._sos_state = None
+                self._sos_rate = int(rate)
                 # 只在真的重算过 sos 之后才改这份回显：gains_db 有值但 rate 缺（那就不重算）时，
                 # 回显必须留在旧值上，否则 state() 会报一条引擎里其实没配上的曲线。
                 self._gains_db = [float(x) for x in list(gains_db)[:10]]
                 self._eq_applied = True
             self._fade_in_sec = float(max(0.0, fade_in_sec or 0.0))
             self._fade_in_frames = int(self._fade_in_sec * (rate or self._rate))
+
+    def _rebuild_eq_for_rate(self, rate: int) -> None:
+        """独占协商可能改变输出率；EQ 必须按真正送入设备的率重新设计。"""
+        rate = int(rate)
+        if not self._eq_applied or rate <= 0 or rate == self._sos_rate:
+            return
+        self._sos = _sos_eq(self._gains_db, rate)
+        self._sos_state = None
+        self._sos_rate = rate
 
     def _arm_priming(self, frac: float = 0.25, wait_s: float = 1.2) -> int:
         """挂上「灌数闸门」：环形攒到 frac 秒之前，回调吐零但**不记丢帧、不推进时钟**。返回阈值。
@@ -1835,6 +1857,22 @@ class NativeEngine:
                     and int(self._ch) == int(ch)
                     and self._shared_device_index == shared_idx)
 
+    def prepare_next(self, path: str, *, seconds: float = 1.0, rate: int = 44100,
+                     ch: int = 2, speed: float = 1.0) -> Dict[str, Any]:
+        """预解码下一首头部，只进内存，不开设备。gapless/crossfade 共用。"""
+        seconds = max(0.05, min(2.0, float(seconds)))
+        raw = self._decode(path, ss=0.0, seconds=seconds, rate=int(rate),
+                           ch=int(ch), speed=float(speed))
+        pcm = np.frombuffer(raw, dtype="<f4").reshape(-1, int(ch)).astype(np.float32, copy=True)
+        with self._lock:
+            self._prefetch_path = path
+            self._prefetch_pcm = pcm
+            self._prefetch_rate = int(rate)
+            self._prefetch_ch = int(ch)
+            self._prefetch_speed = float(speed)
+        return {"ok": True, "path": path, "frames": int(len(pcm)),
+                "seconds": len(pcm) / max(1, int(rate))}
+
     @_serialized_control
     def play(self, path: str, *, pos: float = 0.0, duration: float = 0.0,
              rate: int = 44100, ch: int = 2, device_index: Optional[int] = None,
@@ -1843,7 +1881,8 @@ class NativeEngine:
              shared_device_index: Optional[int] = None,
              source_bits: int = 0, source_rate: int = 0,
              source_ch: int = 0, source_peak: Optional[float] = None,
-             strict_bit_perfect: bool = False) -> Dict[str, Any]:
+             strict_bit_perfect: bool = False, crossfade_sec: float = 0.0,
+             use_prefetch: bool = True) -> Dict[str, Any]:
         note = ""
         _trace("play-enter", file=os.path.basename(path), pos=float(pos),
                req_rate=rate, exclusive=exclusive, ex_req=exclusive_rate,
@@ -1876,6 +1915,33 @@ class NativeEngine:
             _trace("play-neg", ok=ok, rate=ex_rate,
                    tag=(ex_info or {}).get("tag") or "-",
                    note=(note or "-")[:160])
+        prefill = None
+        reader_ss = float(pos)
+        crossfilled = 0
+        if use_prefetch and abs(float(pos)) < 0.01 and abs(float(speed or 1.0) - 1.0) < 1e-6:
+            with self._lock:
+                if (self._prefetch_path == path and self._prefetch_pcm is not None
+                        and self._prefetch_rate == int(ex_rate)
+                        and self._prefetch_ch == int(ch)
+                        and abs(self._prefetch_speed - 1.0) < 1e-6):
+                    prefill = self._prefetch_pcm
+                    self._prefetch_pcm = None
+                    self._prefetch_path = ""
+            if prefill is not None:
+                crossfade_sec = max(0.0, min(20.0, float(crossfade_sec or 0.0)))
+                if crossfade_sec > 0 and self._path and not self._ended:
+                    n = min(int(crossfade_sec * ex_rate), len(prefill))
+                    old = np.zeros((n, ch), dtype=np.float32)
+                    with self._lock:
+                        got = self._take_into(old, n)
+                    if got > 0:
+                        ramp = np.linspace(0.0, 1.0, got, dtype=np.float32)[:, None]
+                        prefill = prefill.copy()
+                        next_head = prefill[:got].copy()
+                        prefill[:got] = old[:got] * np.cos(ramp * np.float32(np.pi / 2))
+                        prefill[:got] += next_head * np.sin(ramp * np.float32(np.pi / 2))
+                        crossfilled = got
+                reader_ss = float(pos) + len(prefill) / max(1, int(ex_rate))
         # 协商在前、停流在后，是这一段的要点：协商不碰设备（见 _negotiate_exclusive），
         # 所以「这一首能不能接着用手里那条流」必须在放掉它之前回答。判据逐项比施工图
         # （_can_reuse_exclusive），不是「差不多同档」；同一档时复用是等价且更干净的路径，
@@ -1909,6 +1975,9 @@ class NativeEngine:
             self._base_pos = float(pos)
             self._consumed = 0
             self._chunks.clear(); self._frames_avail = 0
+            if prefill is not None:
+                self._chunks.append(prefill)
+                self._frames_avail = int(len(prefill))
             self._stop_evt.clear(); self._ended = False
             self._paused = False
             self._eof = False
@@ -1923,9 +1992,10 @@ class NativeEngine:
             # 不能跟界面 —— 否则进度条会跑到音频前面，而这正是本条修复要消灭的那类漂移。
             self._atempo = atempo_product(atempo_chain(self._speed)) or 1.0
             self._spec_pos = 0; self._spec[:] = 0
+            self._rebuild_eq_for_rate(ex_rate)
             self._sos_state = None; self._agc_peak = 0.0
             self._cf_zi = None; self._cf_hist = None   # 新一段从零起，不把上一首的尾巴带进来
-            self._internal_fade_used = False
+            self._internal_fade_used = crossfilled > 0
             self._strict_bit_perfect = bool(strict_bit_perfect)
             # 防爆音淡入地板：configure 刚按用户偏好（常为 0）设过 _fade_in_frames，这里再
             # 兜一段极短爬升，免得 priming 静音结束后第一帧硬跳到非零样本放出一声爆音。
@@ -1933,7 +2003,7 @@ class NativeEngine:
             self._fade_in_frames = max(
                 self._fade_in_frames,
                 self._anti_click_frames(ex_rate, self._strict_bit_perfect))
-            if reuse:
+            if reuse and prefill is None:
                 # 流不重开：让泵/回调在下一拍先把上一首的尾巴收到 0。这里**不许清**
                 # _last_out/_last_tail —— 淡出要从那一帧/那段波形起收，清了就变成
                 # 从满幅新样本硬切的爆音。
@@ -1973,7 +2043,8 @@ class NativeEngine:
             prime_frames = self._arm_priming()
         _trace("play-armed", reuse=int(bool(reuse)), gen=gen, mode=self._mode,
                priming=prime_frames, spd=self._speed,
-               fade=max(0, self._fade_in_frames))
+               fade=max(0, self._fade_in_frames),
+               prefill=0 if prefill is None else len(prefill), crossfade=crossfilled)
         # 顺序要紧：先在同一锁块里挂闸门（见上），再起解码线程，最后开设备流。
         # 流一开就以 ~94 拍/秒向环里要数，而冷启动那一段环是空的 —— 闸门负责把这段
         # 「有意的等待」和「真供不上」分开（判据与实测形状见 _arm_priming 的 docstring）。
@@ -1988,7 +2059,7 @@ class NativeEngine:
                 # 也会立刻返回。等它退干净再起新线程，避免两根 ffmpeg 同时解同一首。
                 old_reader.join(timeout=0.4)
         self._reader = threading.Thread(target=self._reader_loop,
-                                        args=(path, pos, ex_rate, ch, self._speed, gen),
+                                        args=(path, reader_ss, ex_rate, ch, self._speed, gen),
                                         daemon=True, name="salt-native-decode")
         self._reader.start()
         # 开设备流：共享档在本线程、排在 _dev_lock 里；**独占档不在这里开**——把施工图交给
@@ -2300,6 +2371,8 @@ class NativeEngine:
             reasons.append("当前是共享输出（经系统混音器）")
         if abs(self._gain - 1.0) > 1e-9:
             reasons.append("音量 %g ≠ 1.0" % self._gain)
+        if abs(self._rg_gain_db) > 1e-9:
+            reasons.append("ReplayGain %+.2f dB" % self._rg_gain_db)
         if abs(self._balance) > 1e-9:
             reasons.append("声像 %g ≠ 中" % self._balance)
         if self._sos is not None:
@@ -2422,7 +2495,8 @@ class NativeEngine:
                 # priming＝「有意在等一段有货再放行」，和 underruns（真供不上）必须分得开：
                 # 前端设置面板那行「累计丢帧」只有在不把闸门算进去时才是可信数字。
                 "priming": self._priming,
-                "underruns": self._underruns, "gain": self._gain, "balance": self._balance,
+                "underruns": self._underruns, "gain": self._gain,
+                "replaygain_db": self._rg_gain_db, "balance": self._balance,
                 "loudness": self._loudness,
                 # 源侧三量与下混余量：界面要说「5.1 → 立体声，−6 dB 预留 + 限幅器」
                 # 时，数据从这里照抄，不在前端猜。source_ch=0 是「没量到」，不是单声道。

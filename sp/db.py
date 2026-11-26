@@ -148,6 +148,10 @@ _MIGRATIONS = {
         # 「源本来就是 16 位」混成一锅，界面就只能在「全都说不是 bit-perfect」和
         # 「全都说是」之间选一个，两个都是假话。老库靠起播时的 lazy probe 补。
         "bit_depth": "INTEGER NOT NULL DEFAULT 0",
+        "replaygain_track_gain": "REAL",
+        "replaygain_track_peak": "REAL",
+        "replaygain_album_gain": "REAL",
+        "replaygain_album_peak": "REAL",
     },
     "playlists": {"pinned": "INTEGER NOT NULL DEFAULT 0", "description": "TEXT"},
 }
@@ -334,7 +338,8 @@ def library_for(path: str) -> Optional[int]:
 TRACK_COLUMNS = (
     "id, path, title, artist, album, album_artist, genre, year, track_no, disc_no, duration,"
     " bitrate, sample_rate, bit_depth, channels, fmt, size, mtime, folder, filename, lyric_path,"
-    " embedded_lyrics, playable, has_cover, cover_path, library_id, added_at, missing"
+    " embedded_lyrics, playable, has_cover, cover_path, library_id, added_at, missing,"
+    " replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak"
 )
 
 
