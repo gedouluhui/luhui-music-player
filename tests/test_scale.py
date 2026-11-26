@@ -68,7 +68,9 @@ class TestScalePagination(unittest.TestCase):
             db._CONN = None
 
     def get(self, path: str):
-        with urllib.request.urlopen(self.url + path, timeout=10) as response:
+        request = urllib.request.Request(self.url + path,
+            headers={"X-Salt-Token": self.server.api_token})
+        with urllib.request.urlopen(request, timeout=10) as response:
             return json.loads(response.read())
 
     def test_cursor_pages_do_not_overlap_or_skip(self):

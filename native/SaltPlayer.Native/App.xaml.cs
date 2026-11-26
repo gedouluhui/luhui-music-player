@@ -10,7 +10,7 @@ public partial class App : Application
     private static Mutex? _instanceMutex;
     private static EventWaitHandle? _activateEvent;
     private static MainWindow? _mainWindow;
-    private const string InstanceRoot = @"Local\SaltPlayer.Native.";
+    private const string InstanceRoot = @"Global\LuHuiMusic.SingleInstance.";
 
     public App()
     {

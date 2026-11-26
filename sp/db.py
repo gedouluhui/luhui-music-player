@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 # 不同物的入口让人分不清点的是哪个。常量留着只为清理老库，不再用来造新行。
 LEGACY_FAV_PLAYLIST_NAME = "我喜欢的音乐"
 
+SCHEMA_VERSION = 1
 _LOCK = threading.RLock()
 _CONN: Optional[sqlite3.Connection] = None
 # 分页每翻一页都要 total，而 total 是 COUNT(*) 全表扫（实测 20k 首 30~50 ms）。
@@ -119,6 +120,9 @@ def conn() -> sqlite3.Connection:
             _CONN.execute("PRAGMA synchronous=NORMAL")
             _CONN.execute("PRAGMA foreign_keys=ON")
             _CONN.executescript(SCHEMA)
+            version = int(_CONN.execute("PRAGMA user_version").fetchone()[0])
+            if version < SCHEMA_VERSION:
+                _CONN.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             _CONN.commit()
             _seed()
         return _CONN
@@ -158,14 +162,18 @@ _MIGRATIONS = {
 
 
 def ensure_columns(c: sqlite3.Connection) -> None:
+    errors = []
     for table, cols in _MIGRATIONS.items():
         have = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
         for col, decl in cols.items():
             if col not in have:
                 try:
                     c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-                except sqlite3.OperationalError:
-                    pass
+                except sqlite3.OperationalError as exc:
+                    errors.append(f"{table}.{col}: {exc}")
+    if errors:
+        c.rollback()
+        raise sqlite3.OperationalError("数据库迁移失败: " + "; ".join(errors))
     c.commit()
 
 

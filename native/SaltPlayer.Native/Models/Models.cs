@@ -418,6 +418,26 @@ public sealed class PurgeResponse
     [JsonPropertyName("removed")] public int Removed { get; set; }
 }
 
+public sealed class BackupInfo
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("bytes")] public long Bytes { get; set; }
+    [JsonPropertyName("mtime")] public double Mtime { get; set; }
+}
+
+public sealed class IntegrityResult
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("detail")] public string? Detail { get; set; }
+}
+
+public sealed class BackupStatusResponse
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("backups")] public List<BackupInfo> Backups { get; set; } = new();
+    [JsonPropertyName("integrity")] public IntegrityResult Integrity { get; set; } = new();
+}
+
 public sealed class ScanStartResponse
 {
     [JsonPropertyName("ok")] public bool Ok { get; set; }

@@ -10,11 +10,14 @@ jobs:
   python-tests:
     name: Python regression tests
     runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
       # PyAudioWPatch 是 guarded import，CI 没有声卡也不真播；imageio-ffmpeg 则必须装：
       # A4 解码失败测试要用它自带的 ffmpeg 二进制跑子进程，只解码到内存，不开设备。
@@ -31,6 +34,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
       - name: Build LuHuiMusic.exe (Release)
         run: dotnet build native/SaltPlayer.Native/SaltPlayer.Native.csproj -c Release -v minimal

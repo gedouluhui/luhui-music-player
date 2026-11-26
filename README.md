@@ -49,7 +49,7 @@
 
 ## 快速开始（源码）
 
-需要 **Windows 10 1809+ / 11 64 位** 与 **Python 3.10+**（开发机 3.12.3）。
+需要 **Windows 10 1809+ / 11 64 位** 与 **Python 3.12+**（开发机 3.12.3）。
 
 ```bat
 git clone https://github.com/gedouluhui/luhui-music-player.git
@@ -68,7 +68,7 @@ dotnet build native\SaltPlayer.Native\SaltPlayer.Native.csproj -c Release -p:Pla
 产物在：
 
 ```
-native\SaltPlayer.Native\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\LuHuiMusic.exe
+native\SaltPlayer.Native\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\LuHuiMusic.exe
 ```
 
 双击即可。外壳会自动在项目里找到 `salt_player.py` 与 `sp/`，用系统 Python 拉起本地服务；

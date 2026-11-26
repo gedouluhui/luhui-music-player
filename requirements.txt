@@ -1,5 +1,5 @@
 # LuHui音乐播放器 — 本地音频服务依赖（Windows）
-# Python 3.10+；开发机为 3.12.3
+# Python 3.12+；开发机为 3.12.3
 numpy>=1.26
 scipy>=1.11
 mutagen>=1.47

@@ -29,6 +29,8 @@ os.environ.pop("SALTPLAYER_ENGINE_TRACE", None)
 
 from sp import api, db, metadata, scanner  # noqa: E402
 
+_API_TOKEN = ""
+
 
 def _wipe() -> None:
     """Each test starts from an empty DB; scanner/purge assertions are global."""
@@ -175,7 +177,7 @@ def _http(port: int, method: str, path: str, body=None):
 
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     data = None
-    headers = {}
+    headers = {"X-Salt-Token": _API_TOKEN} if _API_TOKEN else {}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -196,8 +198,10 @@ class TestApiHardening(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        global _API_TOKEN
         cls.srv = api.Server()
         cls.srv.start()
+        _API_TOKEN = cls.srv.api_token
         cls.port = cls.srv.port
 
     @classmethod
@@ -213,6 +217,7 @@ class TestApiHardening(unittest.TestCase):
             s.sendall((
                 f"POST /api/playlists HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{self.port}\r\n"
+                f"X-Salt-Token: {_API_TOKEN}\r\n"
                 f"Content-Type: application/json\r\n"
                 f"Content-Length: {limit + 1}\r\n"
                 f"Connection: close\r\n\r\n"

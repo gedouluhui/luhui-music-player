@@ -40,7 +40,7 @@ actually decode depends on the FFmpeg build on your machine. The UI never claims
 
 ## Build from source
 
-Needs **Windows 10 1809+ / 11 x64** and **Python 3.10+**.
+Needs **Windows 10 1809+ / 11 x64** and **Python 3.12+**.
 
 ```bat
 git clone https://github.com/gedouluhui/luhui-music-player.git
@@ -54,7 +54,7 @@ Native shell (recommended; needs .NET SDK 8, Windows App SDK restores via NuGet)
 dotnet build native\SaltPlayer.Native\SaltPlayer.Native.csproj -c Release -p:Platform=x64
 ```
 
-Output: `native\SaltPlayer.Native\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\LuHuiMusic.exe`.
+Output: `native\SaltPlayer.Native\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\LuHuiMusic.exe`.
 The shell finds `salt_player.py` next to the project and launches it with the system Python;
 set `SALTPLAYER_PYTHON` if Python isn't on PATH.
 

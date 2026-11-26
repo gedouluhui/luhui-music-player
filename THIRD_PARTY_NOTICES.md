@@ -20,7 +20,7 @@ LuHui音乐播放器 以 **GNU General Public License v3.0** 发布（见 `LICEN
 
 | 组件 | 版本（开发机） | 许可 | 说明 |
 |---|---|---|---|
-| .NET 8 | 8.0.x | MIT | WinUI 3 应用运行时。 |
+| .NET 10 | 10.0.x | MIT | WinUI 3 应用运行时。 |
 | Windows App SDK | 1.8.260921001 | MIT | WinUI 3 控件、窗口与生命周期。 |
 | Microsoft.Windows.SDK.BuildTools | 10.0.26100.9457 | MIT | 构建工具。 |
 

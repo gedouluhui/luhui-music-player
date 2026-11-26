@@ -53,12 +53,17 @@ def _insert_track(folder: Path, name: str = "song.flac", title: str = "Song") ->
     return int(row["id"])
 
 
+_API_TOKEN = ""
+
+
 def _request(port: int, method: str, path: str, body=None, headers=None,
              host=None):
     """Send one request; returns (status, lower-case headers, parsed JSON)."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     data = None
     hdrs = dict(headers or {})
+    if _API_TOKEN:
+        hdrs.setdefault("X-Salt-Token", _API_TOKEN)
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json")
@@ -89,8 +94,10 @@ def _request(port: int, method: str, path: str, body=None, headers=None,
 class _ServerCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        global _API_TOKEN
         cls.srv = api.Server()
         cls.srv.start()
+        _API_TOKEN = cls.srv.api_token
         cls.port = cls.srv.port
         cls.origin = f"http://127.0.0.1:{cls.port}"
 
@@ -571,9 +578,11 @@ class TestP1ApiToken(_ServerCase):
         super().setUpClass()
 
     def test_api_without_token_is_forbidden(self) -> None:
-        status, _, obj = _request(self.port, "GET", "/api/native/state")
+        status, _, obj = _request(self.port, "GET", "/api/native/state",
+                                  headers={"X-Salt-Token": ""})
         self.assertEqual(status, 403, obj)
-        status, _, obj = _request(self.port, "POST", "/api/native", body={"action": "stop"})
+        status, _, obj = _request(self.port, "POST", "/api/native", body={"action": "stop"},
+                                  headers={"X-Salt-Token": ""})
         self.assertEqual(status, 403, obj)
 
     def test_wrong_token_is_forbidden(self) -> None:
@@ -591,10 +600,11 @@ class TestP1ApiToken(_ServerCase):
         # <img>/<audio> in the WinUI shell cannot attach headers; the shell appends
         # the token to exactly these read-only URLs. Everything else stays header-only.
         status, hs, _ = _request(self.port, "GET", "/api/cover?album=A&artist=B&size=thumb"
-                                 "&token=" + self.TOKEN)
+                                 "&token=" + self.TOKEN, headers={"X-Salt-Token": ""})
         self.assertEqual(status, 200)
         self.assertTrue((hs.get("content-type") or "").startswith("image/"))
-        self.assertEqual(_request(self.port, "GET", "/api/bootstrap?token=" + self.TOKEN)[0], 403)
+        self.assertEqual(_request(self.port, "GET", "/api/bootstrap?token=" + self.TOKEN,
+                                  headers={"X-Salt-Token": ""})[0], 403)
 
     def test_static_page_needs_no_token(self) -> None:
         status, _, _ = _request(self.port, "GET", "/")

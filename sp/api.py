@@ -13,17 +13,19 @@ import math
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import sys
 import threading
 import time
 import urllib.parse
 from email.utils import formatdate
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import db, lyrics as lrc, metadata, playback, scanner
+from . import backup, db, lyrics as lrc, metadata, playback, scanner
 from . import audioplay, downmix
 from .protocol import protocol_manifest
 from .textidx import pinyin_initial
@@ -532,13 +534,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "forbidden origin"}, 403)
                 return False
 
-        token = (os.environ.get("SALTPLAYER_API_TOKEN") or "").strip()
-        if not token:
-            return True
         parsed = urllib.parse.urlparse(self.path)
         if not parsed.path.startswith("/api/"):
             return True
+        if parsed.path == "/api/health":
+            return True
+        token = str(getattr(self.server, "api_token", "") or "").strip()
+        if not token:
+            self._json({"error": "api token unavailable"}, 503)
+            return False
         supplied = self.headers.get("X-Salt-Token") or ""
+        if not supplied:
+            cookie = SimpleCookie()
+            try:
+                cookie.load(self.headers.get("Cookie") or "")
+            except Exception:
+                cookie = SimpleCookie()
+            if "Salt-Token" in cookie:
+                supplied = cookie["Salt-Token"].value
         if (not supplied and self.command in ("GET", "HEAD")
                 and (parsed.path.startswith("/api/cover")
                      or parsed.path.startswith("/api/stream/"))):
@@ -587,13 +600,16 @@ class Handler(BaseHTTPRequestHandler):
         etag = '"%x-%x"' % (st.st_mtime_ns, st.st_size)
         last_mod = formatdate(st.st_mtime, usegmt=True)
         inm = (self.headers.get("If-None-Match") or "").strip()
+        extra = {"ETag": etag, "Last-Modified": last_mod,
+                 "X-Content-Type-Options": "nosniff"}
+        if target.name == "index.html":
+            token = str(getattr(self.server, "api_token", "") or "")
+            if token:
+                extra["Set-Cookie"] = f"Salt-Token={token}; HttpOnly; SameSite=Strict; Path=/"
         if inm and (inm == "*" or etag in [x.strip() for x in inm.split(",")]):
-            return self._send(304, b"", ctype, cache=cache,
-                              extra={"ETag": etag, "Last-Modified": last_mod})
+            return self._send(304, b"", ctype, cache=cache, extra=extra)
         data = target.read_bytes()
-        self._send(200, data, ctype, cache=cache,
-                   extra={"ETag": etag, "Last-Modified": last_mod,
-                          "X-Content-Type-Options": "nosniff"})
+        self._send(200, data, ctype, cache=cache, extra=extra)
 
     def _body(self) -> Dict[str, Any]:
         try:
@@ -647,6 +663,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(scanner.state_snapshot())
         if path == "/api/settings":
             return self._json({"ok": True, "settings": load_settings()})
+        if path == "/api/backup/status":
+            return self._json({"ok": True, "backups": backup.list_backups(),
+                               "integrity": backup.integrity_check(db.db_path())})
         if path == "/api/rtss":
             # 只读状态：设置页据此说明「为什么现在是兼容模式」，以及排除项装没装。
             from . import rtss as rtss_profile
@@ -759,6 +778,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self._native_post(body))
         if path == "/api/settings":
             return self._json({"ok": True, "settings": save_settings(body.get("settings") or body)})
+        if path == "/api/backup/create":
+            try:
+                created = backup.create_backup()
+                return self._json({"ok": True, "path": str(created),
+                                   "backups": backup.list_backups()})
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 500)
+        if path == "/api/backup/restore":
+            try:
+                corrupt = backup.restore_backup(str(body.get("path") or ""))
+                return self._json({"ok": True, "corrupt_copy": str(corrupt)})
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
         if path == "/api/library/pick":
             want_file = bool(body.get("file"))
             fn = UI_HOOKS.get("pick_file" if want_file else "pick_folder")
@@ -1912,6 +1944,8 @@ class Server:
             raise OSError(f"无法绑定本地端口: {e}") from e
         # server_address is the *real* port; it differs from bind_port when 0 was given.
         self.port = int(self.httpd.server_address[1])
+        self.api_token = (os.environ.get("SALTPLAYER_API_TOKEN") or secrets.token_urlsafe(32)).strip()
+        self.httpd.api_token = self.api_token
         self.thread: Optional[threading.Thread] = None
 
     @property
