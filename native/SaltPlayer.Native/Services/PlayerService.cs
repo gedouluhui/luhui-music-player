@@ -572,7 +572,14 @@ public sealed class PlayerService
             {
                 // 后端真的挂了时不能只是界面定格：给一次明确反馈，而不是让用户以为还在播。
                 _offlineNotified = true;
-                LastError = "音频服务无响应，播放可能已中断。设置 → 关于 → 打开后端日志可排查。";
+                LastError = "音频服务无响应，播放已中断。设置 → 关于 → 打开后端日志可排查。";
+                IsPlaying = false;
+                IsBusy = false;
+                _endHandled = true;
+                SetCurrentFlag(false);
+                _poll.Stop();
+                _saveTick.Stop();
+                Raise();
                 ErrorOccurred?.Invoke(LastError);
             }
         }
@@ -598,7 +605,6 @@ public sealed class PlayerService
 
     private async Task SaveQueueAsync()
     {
-        if (Queue.Count == 0) return;
         try
         {
             await _api.PostAsync("queue", new

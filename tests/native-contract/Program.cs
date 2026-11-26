@@ -166,6 +166,25 @@ Test("removing pending current track cancels busy generation", () =>
     Check(player.IsPlaying, "remaining track is not playable");
 });
 
+Test("clearing the queue persists an empty queue", () =>
+{
+    var (player, api) = Service();
+    player.PlayFromAsync(new[] { new Track { Id=1, Duration=100 } }, 0, "fixture").GetAwaiter().GetResult();
+    player.ClearQueueAsync(keepCurrent: false).GetAwaiter().GetResult();
+    var call = api.Calls.LastOrDefault(x => x.Path == "queue");
+    Check(call.Payload.Contains("\"items\":[]"), "empty queue was not sent to the backend");
+});
+
+Test("offline polling stops playback instead of leaving a frozen playing state", () =>
+{
+    var (player, api) = Service();
+    player.PlayFromAsync(new[] { new Track { Id=1, Duration=100 } }, 0, "fixture").GetAwaiter().GetResult();
+    api.Handler = (_, _, _) => throw new System.Net.Http.HttpRequestException("offline");
+    for (int i=0;i<6;i++) Poll(player).GetAwaiter().GetResult();
+    Check(!player.IsPlaying && !player.IsBusy, "offline playback remained active");
+    Check(player.LastError?.Contains("无响应") == true, "offline state was not surfaced");
+});
+
 string? ProtocolError(string json)
 {
     var type = typeof(NativeState).Assembly.GetType("SaltPlayer.Native.Models.ApiProtocol");

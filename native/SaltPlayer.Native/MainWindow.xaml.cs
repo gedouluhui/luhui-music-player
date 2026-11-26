@@ -4135,6 +4135,9 @@ public sealed partial class MainWindow : Window
     // ---- 扫描状态 / 排除目录 ----
     private void StartScanPoll()
     {
+        // 先置 busy，再发首个状态请求：极快扫描可能在第一次 900ms 轮询前就完成，
+        // 若等到 PollScanAsync 看到 running 才置位，就会跳过这次曲库刷新。
+        _scanBusy = true;
         ScanStatusText.Text = "扫描中…";
         if (!_scanPoll.IsEnabled) _scanPoll.Start();
     }
