@@ -894,6 +894,9 @@ def test_seek_eof_generation():
     check("当代线程的真 EOF 仍能把播完判出来",
           st2["ended"] is True and st2["playing"] is False,
           "ended=%s playing=%s" % (st2["ended"], st2["playing"]))
+    # 真实设备回调/独占泵消费 EOF 后才写生命周期；state() 只负责展示。
+    with e._lock:
+        e._pull_locked(441)
     n = len(log)
     g2 = e._gen
     e.seek(40.0)                       # 已播完之后再拖
@@ -2615,6 +2618,27 @@ def test_exclusive_eof_grace():
         e.stop()
 
 
+def test_state_eof_view_does_not_preempt_pump():
+    """state() 可以展示 ended，但不能抢在泵/回调之前写生命周期。
+
+    若 state() 先把 _ended 置真，下一拍 _pull_locked() 只会返回 idle，独占泵的
+    EOF 宽限与释放分支永远看不到 kind=='eof'，队列播完会继续锁住设备。
+    """
+    e = audioplay.get()
+    e.stop()
+    try:
+        _arm(e, eof=True)
+        st = e.state()
+        check("EOF 展示态报 ended", st["ended"] is True, str(st))
+        check("state() 不提前写 _ended", e._ended is False, str(e._ended))
+        with e._lock:
+            _out, filled, kind = e._pull_locked(441)
+        check("泵仍能收到 EOF 并收口", kind == "eof" and filled == 0 and e._ended is True,
+              "kind=%s filled=%s ended=%s" % (kind, filled, e._ended))
+    finally:
+        e.stop()
+
+
 class _FakeShared:
     """假共享流：只回答「有没有被关掉」，不碰 PortAudio。"""
 
@@ -3263,6 +3287,7 @@ def main():
     test_exclusive_release_drains_fade()
     test_switch_fade_uses_waveform()
     test_exclusive_eof_grace()
+    test_state_eof_view_does_not_preempt_pump()
     test_shared_stream_reuse()
     test_bit_perfect_knobs()
     test_spectrum_live_in_exclusive()

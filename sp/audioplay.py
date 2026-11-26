@@ -2164,6 +2164,7 @@ class NativeEngine:
         _trace("seek-restarted", pos=float(pos), gen=gen, rate=rate,
                old_reader_alive=old_alive)
 
+    @_serialized_control
     def stop(self) -> None:
         _trace("stop-enter", gen=self._gen,
                file=os.path.basename(self._path or "") or "-",
@@ -2377,11 +2378,11 @@ class NativeEngine:
             # 同时报 playing=True 和 ended=True —— 前端 nativePollTick 的跳曲边沿认的是
             # 「playing 由真转假 且 ended」，于是那一次轮询什么都不会发生，得等下一拍才跳。
             eof_empty = self._eof and self._frames_avail == 0
-            if eof_empty and not self._ended:
-                _trace("state-eof->ended", consumed=self._consumed,
-                       base=self._base_pos, avail=self._frames_avail)
-                self._ended = True
-            playing = (not self._paused) and (not self._ended)
+            # state() 是只读展示口：EOF 的生命周期只能由 _pull_locked() 在设备
+            # 回调/独占泵里结算。若这里抢先写 _ended，下一拍会变成 idle，泵的
+            # EOF 宽限与释放分支就永远看不到 kind=='eof'。
+            ended = self._ended or eof_empty
+            playing = (not self._paused) and (not ended)
             return {
                 "ok": True, "engine": "native",
                 "path": self._path, "playing": playing,
@@ -2390,7 +2391,7 @@ class NativeEngine:
                 # 设备/宿主 API 错配是「界面在播、耳朵没声」最常见的成因，所以把**真正
                 # 开流的那台端点**也报出来：共享档不等于 PortAudio 的全局默认设备。
                 "out_rate": self._rate, "out_device_index": self._shared_device_index,
-                "ended": self._ended, "mode": self._mode, "native_note": self._native_note,
+                "ended": ended, "mode": self._mode, "native_note": self._native_note,
                 "speed": self._speed,
                 # 解码错误（A4/A5）：None＝没出错。有值时形状
                 # {"kind": "decode_failed"|"decoder_unavailable", "detail", "rc", "frames"}。
