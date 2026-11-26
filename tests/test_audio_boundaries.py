@@ -60,6 +60,15 @@ class TestAudioBoundaries(unittest.TestCase):
         self.assertTrue(self.engine._internal_fade_used,
                         "generated strict-mode silence did not invalidate bit-perfect")
 
+    def test_generated_priming_or_pause_silence_invalidates_strict_claim(self):
+        self.engine._strict_bit_perfect = True
+        self.engine._paused = True
+        self.engine._ended = False
+        out, filled, kind = self.engine._pull_locked(8)
+        self.assertEqual((filled, kind), (0, "idle"))
+        self.assertTrue(self.engine._internal_fade_used)
+        self.assertFalse(np.any(out))
+
     def test_unknown_source_channel_count_blocks_bit_perfect(self):
         self.engine._mode = "exclusive"
         self.engine._source_ch = 0

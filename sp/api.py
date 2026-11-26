@@ -315,7 +315,7 @@ def _track_page(q: Dict[str, Any]) -> Tuple[int, int, bool, str, int, int]:
         requested = TRACK_PAGE_DEFAULT
     limit = max(1, min(requested, TRACK_PAGE_CAP))
     fingerprint = _track_cursor_fingerprint(q)
-    generation = db.write_gen()
+    generation = db.catalog_gen()
     seed = secrets.randbits(31) if q.get("order") == "random" else 0
     try:
         offset = int(q.get("offset") or 0)
@@ -838,6 +838,22 @@ class Handler(BaseHTTPRequestHandler):
                                           if body.get("publisher_thumbprint") else None),
                     manifest=body.get("manifest") if isinstance(body.get("manifest"), dict) else None)
                 return self._json({"ok": True, "path": str(staged)})
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+        if path == "/api/update/prepare":
+            try:
+                allowed = os.environ.get("SALTPLAYER_INSTALL_DIR") or ""
+                requested = Path(str(body.get("install_dir") or "")).resolve()
+                if not allowed or os.path.normcase(str(requested)) != os.path.normcase(str(Path(allowed).resolve())):
+                    return self._json({"ok": False, "error": "install directory is not authorized"}, 403)
+                result = update.prepare_update(
+                    str(body.get("path") or ""), requested, str(body.get("sha256") or ""),
+                    parent_pid=int(body.get("parent_pid") or 0),
+                    allow_unsigned=bool(body.get("allow_unsigned", False)),
+                    publisher_thumbprint=(str(body["publisher_thumbprint"])
+                                          if body.get("publisher_thumbprint") else None),
+                    manifest=body.get("manifest") if isinstance(body.get("manifest"), dict) else None)
+                return self._json(result)
             except Exception as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
         if path == "/api/update/apply":

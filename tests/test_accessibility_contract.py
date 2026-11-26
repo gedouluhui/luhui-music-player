@@ -29,6 +29,14 @@ class TestAccessibilityContract(unittest.TestCase):
                                 or controls[name].get(PRESENTATION + "AutomationProperties.Name"),
                                 f"{name} has no automation name")
 
+    def test_az_lazy_load_rejects_stale_requests(self):
+        code = (XAML.parent / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+        start = code.index("private async Task LoadAzLetterAsync")
+        block = code[start:start + 1800]
+        self.assertIn("_azGeneration", block)
+        self.assertIn("request != _azGeneration", block)
+        self.assertIn("_viewMode != \"songs\"", block)
+
     def test_custom_controls_restore_system_focus_visuals(self):
         app = (XAML.parent / "App.xaml").read_text(encoding="utf-8")
         self.assertGreaterEqual(app.count('Property="UseSystemFocusVisuals" Value="True"'), 3)

@@ -32,6 +32,8 @@ Copy-Item (Join-Path $Root "web") $Backend -Recurse
 Copy-Item (Join-Path $Root "requirements.lock") $Backend
 New-Item -ItemType Directory -Path (Join-Path $Backend "python") -Force | Out-Null
 Copy-Item (Join-Path $PythonDir "*") (Join-Path $Backend "python") -Recurse -Force
+$SitePackages = Join-Path $Backend "python/Lib/site-packages"
+if (Test-Path $SitePackages) { Remove-Item $SitePackages -Recurse -Force }
 Copy-Item (Join-Path $Root "LICENSE") $Stage
 Copy-Item (Join-Path $Root "THIRD_PARTY_NOTICES.md") $Stage
 Copy-Item (Join-Path $Root "README.md") $Stage
@@ -55,4 +57,12 @@ python (Join-Path $Root "packaging/verify_portable.py") $Stage --zip $Zip
 if ($LASTEXITCODE -ne 0) { throw "deterministic ZIP creation failed" }
 python (Join-Path $Root "packaging/verify_portable.py") $Zip
 if ($LASTEXITCODE -ne 0) { throw "final ZIP verification failed" }
+$ReleasePrivateKey = $env:SALTPLAYER_RELEASE_PRIVATE_KEY
+if ($ReleasePrivateKey) {
+    if (-not $env:SALTPLAYER_RELEASE_PUBLISHER) { throw "SALTPLAYER_RELEASE_PUBLISHER is required with the release key" }
+    python (Join-Path $Root "packaging/sign_release_manifest.py") $Zip `
+        --version $Version --publisher $env:SALTPLAYER_RELEASE_PUBLISHER `
+        --private-key $ReleasePrivateKey --output "$Zip.release.json"
+    if ($LASTEXITCODE -ne 0) { throw "detached release signing failed" }
+}
 Write-Host "Portable package: $Zip"

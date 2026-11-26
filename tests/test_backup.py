@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -91,6 +92,24 @@ class TestBackup(unittest.TestCase):
                 backup.restore_backup(path)
         self.assertIsNone(db.query_one("SELECT id FROM playlists WHERE name='keep'"))
         self.assertTrue(backup.integrity_check(db.db_path())["ok"])
+
+    def test_failed_restore_preserves_committed_wal_and_corrupt_snapshot(self):
+        path = backup.create_backup()
+        db.write("INSERT INTO playlists(name, created_at, updated_at) VALUES('wal-live',2,2)")
+        observer = sqlite3.connect(str(db.db_path()))
+        self.addCleanup(observer.close)
+        self.assertEqual(observer.execute(
+            "SELECT COUNT(*) FROM playlists WHERE name='wal-live'").fetchone()[0], 1)
+        with mock.patch("sp.backup.os.replace", side_effect=OSError("injected replace failure")):
+            with self.assertRaises(OSError):
+                backup.restore_backup(path)
+        self.assertIsNotNone(db.query_one("SELECT id FROM playlists WHERE name='wal-live'"))
+        corrupt = list(db.db_path().parent.glob("library.sqlite3.corrupt-*"))
+        self.assertTrue(corrupt)
+        saved = sqlite3.connect(str(corrupt[-1]))
+        self.addCleanup(saved.close)
+        self.assertEqual(saved.execute(
+            "SELECT COUNT(*) FROM playlists WHERE name='wal-live'").fetchone()[0], 1)
 
     def test_corrupt_backup_is_rejected(self):
         path = backup.create_backup()

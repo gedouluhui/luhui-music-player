@@ -1217,6 +1217,11 @@ class NativeEngine:
             return 0
         return int(ANTI_CLICK_SECONDS * max(1, int(rate)))
 
+    def _note_generated_silence(self) -> None:
+        with self._lock:
+            if self._strict_bit_perfect:
+                self._internal_fade_used = True
+
     def _exclusive_loop(self, my_stop: threading.Event) -> None:
         """泵的**外壳**：进去建流、出来放流，都排在同一根线程上。
 
@@ -1370,6 +1375,7 @@ class NativeEngine:
                     elif time.monotonic() - eof_at >= self._EX_EOF_GRACE_S:
                         _trace("pump-grace-close", gen=self._gen,
                                grace=time.monotonic() - eof_at)
+                        self._note_generated_silence()
                         st.write_silence()
                         self._close_exclusive("本曲播完，已释放独占设备（系统声音恢复）")
                         return
@@ -1382,6 +1388,7 @@ class NativeEngine:
                     # 没货也得把这拍占住：独占的节拍由设备驱动，跳过一拍就是手里空一拍。
                     # 记进 silence_blocks（和 underruns 分家：一个是「有意铺静音」，
                     # 一个是「解码供不上」，混成一列就分不清两种病）。
+                    self._note_generated_silence()
                     st.write_silence()
             except Exception as e:
                 self._fallback_to_shared("独占投递异常：%s: %s" % (type(e).__name__, e))
@@ -1448,6 +1455,8 @@ class NativeEngine:
         低频能量，听感上是一声很轻的「噗」。倒放的起点恰是已播出的末帧（值连续），
         频谱仍留在音乐带里，不会凭空多出一坨低频。
         """
+        if self._strict_bit_perfect:
+            self._internal_fade_used = True
         ramp = np.linspace(1.0, 0.0, n, dtype=np.float32)[:, None]
         if wave is not None and getattr(wave, "ndim", 0) == 2 and wave.shape[0] >= n:
             return (wave[-n:][::-1] * ramp).astype(np.float32)
@@ -1467,8 +1476,7 @@ class NativeEngine:
             strict = self._strict_bit_perfect
         if strict:
             # 严格逐位不伪造淡出样本；设备周期仍须填满，生成静音同样使逐位声明失效。
-            with self._lock:
-                self._internal_fade_used = True
+            self._note_generated_silence()
             st.write_silence()
             return
         wf = st.wf
@@ -1502,6 +1510,8 @@ class NativeEngine:
         """
         out = np.zeros((frames, self._ch), np.float32)
         if self._paused or self._ended:
+            if self._strict_bit_perfect:
+                self._internal_fade_used = True
             return out, 0, "idle"
         if self._priming:
             # 灌数窗口（seek/起播后那 ~85ms）：宁可把时钟按住，也不让 seek 点成串空拍。
@@ -1514,20 +1524,28 @@ class NativeEngine:
                 _trace("priming-release", avail=self._frames_avail,
                        need=self._prime_frames, eof=self._eof)
             else:
+                if self._strict_bit_perfect:
+                    self._internal_fade_used = True
                 return out, 0, "priming"
         filled = self._take_into(out, frames)
         if filled == 0 and self._eof:
             _trace("pull-eof->ended", consumed=self._consumed,
                    base=self._base_pos, avail=self._frames_avail, gen=self._gen)
             self._ended = True
+            if self._strict_bit_perfect:
+                self._internal_fade_used = True
             return out, 0, "eof"
         if filled == 0:
             self._underruns += 1
+            if self._strict_bit_perfect:
+                self._internal_fade_used = True
             return out, 0, "empty"
         if self._consumed == 0:
             _trace("pull-first-data", frames=filled, gen=self._gen,
                    ended=self._ended)
         if filled < frames:
+            if self._strict_bit_perfect:
+                self._internal_fade_used = True  # 不足一拍的尾部由引擎补零
             # 文件尾的最后一块不是「解码供不上」：ffmpeg 正常读完，给不满一拍是必然。
             # 以前把这一记也算进 underruns，每播完一首就多一次假丢帧（诊断里最常见
             # 的那个「1 次」几乎全是它）。
@@ -2217,11 +2235,13 @@ class NativeEngine:
                 "bit_perfect": bp, "bit_perfect_blocking": blocking,
                 "exclusive": view or None}
 
+    @_serialized_control
     def pause(self) -> None:
         with self._lock:
             _trace("pause", ended=self._ended, paused=self._paused, gen=self._gen)
             self._paused = True
 
+    @_serialized_control
     def resume(self) -> None:
         with self._cond:
             _trace("resume", ended=self._ended, paused=self._paused, eof=self._eof,

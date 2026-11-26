@@ -272,6 +272,28 @@ Test("library catalog releases loaded pages when its view is left", () =>
     Check(catalog.Items.Count == 1, "catalog could not reload after release");
 });
 
+Test("library catalog restarts from page one when a cursor goes stale", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    var second = false;
+    api.Handler = (_, path, _) =>
+    {
+        if (path.Contains("cursor=c2"))
+        {
+            second = true;
+            throw new System.Net.Http.HttpRequestException("GET tracks → 409 {\\\"error\\\":\\\"cursor_stale\\\"}");
+        }
+        return Task.FromResult(JsonSerializer.Serialize(new { ok = true,
+            items = new[] { new { id = 1, title = "Song" } }, total = 2,
+            next_cursor = second ? null : "c2" }));
+    };
+    var catalog = new SaltPlayer.Native.Services.LibraryCatalog(api);
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    catalog.LoadNextPageAsync().GetAwaiter().GetResult();
+    Check(second && catalog.Items.Count == 1 && catalog.Items[0].Id == 1,
+        "stale cursor did not restart cleanly");
+});
+
 Test("library catalog loads cursor pages without materializing the full library", () =>
 {
     var api = new SaltPlayer.Native.Services.ApiClient();
@@ -292,19 +314,21 @@ Test("library catalog loads cursor pages without materializing the full library"
         "cursor pages overlapped or skipped");
 });
 
-Test("update service stages and applies only through guarded backend APIs", () =>
+Test("update service prepares an out-of-process helper instead of swapping a running image", () =>
 {
     var api = new SaltPlayer.Native.Services.ApiClient();
-    api.Handler = (_, path, _) => Task.FromResult(path == "update/stage"
-        ? "{\"ok\":true,\"path\":\"C:/data/updates/app.zip\"}" : "{\"ok\":true}");
+    api.Handler = (_, _, _) => Task.FromResult(
+        "{\"ok\":true,\"python_path\":\"pythonw.exe\",\"helper_path\":\"update_helper.py\",\"job_path\":\"job.json\"}");
     var service = new SaltPlayer.Native.Services.UpdateService(api);
+    var started = 0;
+    var exits = 0;
+    service.ProcessStarter = _ => { started++; return true; };
+    service.ExitRequested += () => exits++;
     var ok = service.CheckAndApplyAsync(new SaltPlayer.Native.Models.UpdateInfo(
         "C:/updates/app.zip", new string('a', 64), false)).GetAwaiter().GetResult();
-    Check(ok, "update staging/apply failed");
-    Check(api.Calls.Any(c => c.Path == "update/stage" && c.Payload.Contains("app.zip")),
-        "guarded staging endpoint not called");
-    Check(api.Calls.Any(c => c.Path == "update/apply" && c.Payload.Contains("app.zip")),
-        "guarded apply endpoint not called");
+    Check(ok && started == 1 && exits == 1, "prepared helper was not launched before exit");
+    Check(api.Calls.Count == 1 && api.Calls[0].Path == "update/prepare",
+        "running installation was modified through a guarded API");
 });
 
 string? ProtocolError(string json)

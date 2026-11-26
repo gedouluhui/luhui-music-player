@@ -439,6 +439,9 @@ public sealed class UpdateResponse
     [JsonPropertyName("ok")] public bool Ok { get; set; }
     [JsonPropertyName("path")] public string? Path { get; set; }
     [JsonPropertyName("rollback")] public string? Rollback { get; set; }
+    [JsonPropertyName("python_path")] public string? PythonPath { get; set; }
+    [JsonPropertyName("helper_path")] public string? HelperPath { get; set; }
+    [JsonPropertyName("job_path")] public string? JobPath { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
 }
 

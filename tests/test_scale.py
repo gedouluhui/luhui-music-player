@@ -139,6 +139,14 @@ class TestScalePagination(unittest.TestCase):
         self.assertEqual(caught.exception.code, 409)
         self.assertEqual(json.loads(caught.exception.read())["error"], "cursor_stale")
 
+    def test_queue_and_history_writes_do_not_invalidate_catalog_cursor(self):
+        first = self.get("/api/tracks?limit=200")
+        cursor = urllib.parse.quote(first["next_cursor"], safe="")
+        self.post("/api/queue", {"items": [1, 2, 3], "index": 0})
+        db.record_play(1, 1000)
+        second = self.get("/api/tracks?limit=200&cursor=" + cursor)
+        self.assertEqual(len(second["items"]), 200)
+
     def test_random_cursor_keeps_one_seed_across_pages(self):
         first = self.get("/api/tracks?order=random&limit=200")
         cursor = urllib.parse.quote(first["next_cursor"], safe="")

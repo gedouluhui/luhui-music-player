@@ -303,10 +303,31 @@ public sealed class BackendService : IDisposable
         return null;
     }
 
+    private static bool PythonSupported(string path)
+    {
+        try
+        {
+            using var process = Process.Start(new ProcessStartInfo(path)
+            {
+                Arguments = "-c \"import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            return process is not null && process.WaitForExit(5000) && process.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static string? FindPython(string backendRoot)
     {
         var env = Environment.GetEnvironmentVariable("SALTPLAYER_PYTHON");
-        if (!string.IsNullOrWhiteSpace(env) && File.Exists(env))
+        if (!string.IsNullOrWhiteSpace(env) && File.Exists(env) && PythonSupported(env))
         {
             return env;
         }
@@ -319,7 +340,7 @@ public sealed class BackendService : IDisposable
         };
         foreach (var p in local)
         {
-            if (File.Exists(p)) return p;
+            if (File.Exists(p) && PythonSupported(p)) return p;
         }
 
         var pathDirs = (Environment.GetEnvironmentVariable("PATH") ?? "")
@@ -331,7 +352,7 @@ public sealed class BackendService : IDisposable
                 try
                 {
                     var p = Path.Combine(d.Trim('"'), name);
-                    if (File.Exists(p)) return p;
+                    if (File.Exists(p) && PythonSupported(p)) return p;
                 }
                 catch
                 {
@@ -342,7 +363,7 @@ public sealed class BackendService : IDisposable
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var guessed = new List<string>();
-        foreach (var ver in new[] { "313", "312", "311", "310" })
+        foreach (var ver in new[] { "314", "313", "312" })
         {
             guessed.Add(Path.Combine(localApp, "Programs", "Python", $"Python{ver}", "pythonw.exe"));
             guessed.Add(Path.Combine(home, "anaconda3", "pythonw.exe"));
@@ -350,7 +371,7 @@ public sealed class BackendService : IDisposable
         }
         foreach (var p in guessed)
         {
-            if (File.Exists(p)) return p;
+            if (File.Exists(p) && PythonSupported(p)) return p;
         }
         return null;
     }

@@ -43,6 +43,8 @@ class TestDiagnostics(unittest.TestCase):
                 "X-Salt-Token: " + marker + "\n"
                 "Salt-Token=" + marker + "; Path=/\n"
                 r"C:\Users\Alice\Music\private.flac" + "\n"
+                r"C:\Users\Alice Smith\Music\private song.flac" + "\n"
+                r"\\fileserver\private share\music\song.flac" + "\n"
                 "/home/alice/music/private.flac\n"
                 "ordinary diagnostic detail\n",
                 encoding="utf-8")
@@ -55,6 +57,8 @@ class TestDiagnostics(unittest.TestCase):
                 text = archive.read("logs/backend.log").decode("utf-8")
             self.assertNotIn(marker, text)
             self.assertNotIn("Alice", text)
+            self.assertNotIn("fileserver", text)
+            self.assertNotIn("private share", text)
             self.assertNotIn("/home/alice", text)
             self.assertIn("[REDACTED]", text)
             self.assertIn("ordinary diagnostic detail", text)

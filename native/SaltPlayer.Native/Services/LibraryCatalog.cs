@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Net.Http;
 using SaltPlayer.Native.Models;
 
 namespace SaltPlayer.Native.Services;
@@ -53,14 +54,22 @@ public sealed class LibraryCatalog
     public async Task LoadNextPageAsync()
     {
         if (string.IsNullOrEmpty(NextCursor)) return;
-        await _gate.WaitAsync().ConfigureAwait(true);
         try
         {
-            await LoadPageAsync(_generation, NextCursor).ConfigureAwait(true);
+            await _gate.WaitAsync().ConfigureAwait(true);
+            try
+            {
+                await LoadPageAsync(_generation, NextCursor).ConfigureAwait(true);
+            }
+            finally
+            {
+                _gate.Release();
+            }
         }
-        finally
+        catch (HttpRequestException ex) when (ex.Message.Contains("409")
+                                               && ex.Message.Contains("cursor_stale"))
         {
-            _gate.Release();
+            await LoadFirstPageAsync(Query, Order, Descending).ConfigureAwait(true);
         }
     }
 

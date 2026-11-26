@@ -60,6 +60,8 @@ The shell finds `salt_player.py` next to the project and launches it with the sy
 set `SALTPLAYER_PYTHON` if Python isn't on PATH. To attach the native shell to an external backend,
 set `SALTPLAYER_NATIVE_API=http://127.0.0.1:<port>` and provide its token through
 `SALTPLAYER_NATIVE_TOKEN` (or `SALTPLAYER_API_TOKEN`); tokenless external attachment is rejected.
+Portable updates also require `SALTPLAYER_INSTALL_DIR` to authorize the target and
+`SALTPLAYER_RELEASE_PUBLIC_KEY` to pin the release signer.
 
 Browser / dev mode (no build step, edit `web/` and refresh):
 

@@ -113,7 +113,7 @@ PyQt5 + QtWebEngine 的旧外壳仍保留，方便在 Chromium 87 内核下调�
 
 设置 `SALTPLAYER_DATA` 可把数据根换到别处（测试与多实例隔离用）；
 `SALTPLAYER_BACKEND_DIR`、`SALTPLAYER_PYTHON` 可覆盖后端目录与解释器路径。
-原生壳接外部后端时设置 `SALTPLAYER_NATIVE_API=http://127.0.0.1:<port>`，并用 `SALTPLAYER_NATIVE_TOKEN`（或 `SALTPLAYER_API_TOKEN`）提供该后端的令牌；不会静默使用无令牌连接。
+原生壳接外部后端时设置 `SALTPLAYER_NATIVE_API=http://127.0.0.1:<port>`，并用 `SALTPLAYER_NATIVE_TOKEN`（或 `SALTPLAYER_API_TOKEN`）提供该后端的令牌；不会静默使用无令牌连接。便携更新另需 `SALTPLAYER_INSTALL_DIR` 授权安装目录、`SALTPLAYER_RELEASE_PUBLIC_KEY` 固定发布公钥。
 
 ## 结构
 

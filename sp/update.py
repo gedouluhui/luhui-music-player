@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
 from pathlib import Path
 
+from . import release
 from .config import data_root
 from .portable import verify_zip
 
@@ -38,6 +41,8 @@ def _authenticode_info(path: Path) -> tuple[bool, str]:
 def _manifest_valid(package: Path, expected_sha256: str, manifest: dict | None) -> bool:
     if manifest is None:
         return True
+    if isinstance(manifest, dict) and manifest.get("schema") == release.SCHEMA:
+        return release.verify_release_manifest(package, manifest)
     if not isinstance(manifest, dict) or manifest.get("schema") != "luhui-update-1":
         return False
     version = str(manifest.get("version") or "")
@@ -61,6 +66,8 @@ def verify_package(path: Path | str, expected_sha256: str, *,
         if not valid:
             return False
         return not publisher_thumbprint or signer.strip().upper() == publisher_thumbprint.strip().upper()
+    if isinstance(manifest, dict) and manifest.get("schema") == release.SCHEMA:
+        return _manifest_valid(package, actual, manifest)
     return bool(allow_unsigned)
 
 
@@ -89,6 +96,34 @@ def stage_update(path: Path | str, expected_sha256: str, *,
     finally:
         staged.unlink(missing_ok=True)
     return target
+
+
+def prepare_update(path: Path | str, install_root: Path | str, expected_sha256: str, *,
+                   parent_pid: int, allow_unsigned: bool = False,
+                   publisher_thumbprint: str | None = None,
+                   manifest: dict | None = None) -> dict:
+    staged = stage_update(path, expected_sha256, allow_unsigned=allow_unsigned,
+                          publisher_thumbprint=publisher_thumbprint, manifest=manifest)
+    checked = verify_zip(staged)
+    if not checked.get("ok"):
+        raise ValueError("portable manifest verification failed")
+    job_path = staged.parent / f"update-{time.time_ns()}.json"
+    python_path = Path(sys.executable)
+    pythonw = python_path.with_name("pythonw.exe")
+    if pythonw.is_file():
+        python_path = pythonw
+    job = {"package": str(staged), "install_dir": str(Path(install_root).resolve()),
+           "sha256": expected_sha256.lower(), "parent_pid": int(parent_pid),
+           "allow_unsigned": bool(allow_unsigned),
+           "publisher_thumbprint": publisher_thumbprint, "manifest": manifest,
+           "release_public_key": os.environ.get("SALTPLAYER_RELEASE_PUBLIC_KEY") or ""}
+    temporary = job_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(job, ensure_ascii=False, indent=2) + "\n",
+                         encoding="utf-8", newline="\n")
+    os.replace(temporary, job_path)
+    return {"ok": True, "python_path": str(python_path),
+            "helper_path": str(Path(__file__).with_name("update_helper.py")),
+            "job_path": str(job_path)}
 
 
 def apply_portable_update(path: Path | str, install_root: Path | str,

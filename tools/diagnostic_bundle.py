@@ -26,8 +26,13 @@ def redact(data: bytes) -> bytes:
     text = re.sub(r"(?i)([?&](?:token|api_token)=)[^&\s\"']+", r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(X-Salt-Token[\"']?\s*[:=]\s*)[^,\s\"']+", r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(Salt-Token=)[^;,\s\"']+", r"\1[REDACTED]", text)
+    text = re.sub(r'(?i)"[A-Z]:[\\/][^"\r\n]*"', '"[PATH]"', text)
+    text = re.sub(r'(?i)"\\\\[^"\r\n]+"', '"[PATH]"', text)
+    # Unquoted log paths may contain spaces; redact through the line terminator.
+    text = re.sub(r"(?i)(?<!\S)[A-Z]:[\\/][^\r\n]+", "[PATH]", text)
+    text = re.sub(r"(?i)(?<!\S)\\\\[^\r\n]+", "[PATH]", text)
     text = re.sub(r"(?i)\b[A-Z]:[\\/](?:[^\\/\s:\"<>|]+[\\/])*[^\\/\s:\"<>|]*", "[PATH]", text)
-    text = re.sub(r"(?<![A-Za-z0-9])/(?:home|Users)/[^\s\"']+", "[PATH]", text)
+    text = re.sub(r"(?<![A-Za-z0-9])/(?:home|Users)/[^\r\n\"']+", "[PATH]", text)
     return text.encode("utf-8")
 
 

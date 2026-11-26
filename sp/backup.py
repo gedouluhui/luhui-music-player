@@ -72,11 +72,19 @@ def restore_backup(path: Path | str) -> Path:
         raise ValueError("备份完整性检查失败：" + checked["detail"])
     target = db.db_path()
     with scanner._SCAN_DATA_LOCK, db._LOCK:
+        corrupt = target.with_name(target.name + f".corrupt-{time.time_ns()}")
+        staged = target.with_name(target.name + f".restore-{time.time_ns()}.tmp")
+        if target.exists():
+            # Main 文件不包含仍留在 WAL 的已提交事务；用 SQLite backup API 抓一致快照。
+            destination = sqlite3.connect(str(corrupt))
+            try:
+                db.conn().backup(destination)
+                destination.commit()
+            finally:
+                destination.close()
         if db._CONN is not None:
             db._CONN.close()
             db._CONN = None
-        corrupt = target.with_name(target.name + f".corrupt-{int(time.time() * 1000)}")
-        staged = target.with_name(target.name + f".restore-{time.time_ns()}.tmp")
         try:
             # Validate the staged copy, not merely the source: this is the exact
             # byte sequence that will become the live database.
@@ -86,15 +94,15 @@ def restore_backup(path: Path | str) -> Path:
                 raise ValueError("恢复副本完整性检查失败：" + checked["detail"])
             with staged.open("r+b") as handle:
                 os.fsync(handle.fileno())
-            if target.exists():
-                shutil.copy2(target, corrupt)
+            os.replace(staged, target)
+            # 只在主库替换成功后清理旧 WAL；替换失败时原 main+WAL 必须保持可恢复。
             for suffix in ("-wal", "-shm"):
                 Path(str(target) + suffix).unlink(missing_ok=True)
-            os.replace(staged, target)
         except BaseException:
             staged.unlink(missing_ok=True)
             raise
         db._COUNT_CACHE.clear()
         db._WRITE_GEN += 1
+        db.mark_catalog_changed()
         db.conn().execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     return corrupt

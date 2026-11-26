@@ -20,7 +20,8 @@ FORBIDDEN_NAMES = {".env", "credentials.json", "settings.json", "library.sqlite3
 
 def forbidden(relative: str) -> bool:
     path = PurePosixPath(relative)
-    return (path.suffix.lower() in FORBIDDEN_SUFFIXES
+    public_ca_bundle = path.name.lower() in {"cacert.pem", "ca-bundle.crt"}
+    return ((path.suffix.lower() in FORBIDDEN_SUFFIXES and not public_ca_bundle)
             or path.name.lower() in FORBIDDEN_NAMES
             or relative.startswith("data/")
             or "__pycache__" in path.parts)

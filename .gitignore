@@ -3,6 +3,7 @@ native/SaltPlayer.Native/bin/
 native/SaltPlayer.Native/obj/
 native/dist/
 dist/
+dist-*/
 build/
 .worktrees/
 __pycache__/

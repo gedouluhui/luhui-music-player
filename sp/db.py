@@ -109,6 +109,8 @@ _CONN: Optional[sqlite3.Connection] = None
 # 都会把 _WRITE_GEN 抬起来，缓存随即失效，不会把旧数字端给前端。
 _COUNT_CACHE: Dict[Any, Any] = {}
 _WRITE_GEN = 0
+_CATALOG_GEN = 0
+_CATALOG_SQL = re.compile(r"\b(?:tracks|playlists|playlist_items|favorites)\b", re.IGNORECASE)
 
 
 def conn() -> sqlite3.Connection:
@@ -209,33 +211,39 @@ def query_one(sql: str, args: Iterable[Any] = ()) -> Optional[sqlite3.Row]:
 
 def write(sql: str, args: Iterable[Any] = ()) -> int:
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         cur = c.execute(sql, tuple(args))
         c.commit()
         _WRITE_GEN += 1
+        if _CATALOG_SQL.search(sql):
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
         return cur.lastrowid
 
 
 def many(sql: str, seq: Iterable[Iterable[Any]]) -> int:
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         cur = c.executemany(sql, [tuple(s) for s in seq])
         c.commit()
         _WRITE_GEN += 1
+        if _CATALOG_SQL.search(sql):
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
         return cur.rowcount
 
 
 def script(sql: str) -> None:
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         c.executescript(sql)
         c.commit()
         _WRITE_GEN += 1
+        if _CATALOG_SQL.search(sql):
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
 
 
@@ -250,7 +258,7 @@ def batch(stmts: List[tuple]) -> int:
     if not stmts:
         return 0
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         try:
             for sql, args in stmts:
@@ -260,6 +268,8 @@ def batch(stmts: List[tuple]) -> int:
             c.rollback()
             raise
         _WRITE_GEN += 1
+        if any(_CATALOG_SQL.search(sql) for sql, _args in stmts):
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
     return len(stmts)
 
@@ -482,7 +492,7 @@ def mark_missing_not_in(paths: Iterable[str], library_id: Optional[int] = None) 
 def purge_missing() -> int:
     """在同一写事务内冻结失效 ID、清引用并删曲目；返回 DELETE 的实际行数。"""
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         removed = 0
         try:
@@ -512,6 +522,8 @@ def purge_missing() -> int:
             c.rollback()
             raise
         _WRITE_GEN += 1
+        if removed:
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
         return removed
 
@@ -624,6 +636,22 @@ def write_gen() -> int:
         return _WRITE_GEN
 
 
+def catalog_gen() -> int:
+    """Generation for list-visible mutations only.
+
+    Queue/history/meta writes must not invalidate a catalog page while music plays.
+    """
+    with _LOCK:
+        return _CATALOG_GEN
+
+
+def mark_catalog_changed() -> None:
+    global _CATALOG_GEN
+    with _LOCK:
+        _CATALOG_GEN += 1
+        _COUNT_CACHE.clear()
+
+
 def track_count(where: List[str], args: List[Any]) -> int:
     """筛选条件下的总数。同一代（期间没有写库）里按条件缓存，翻页不再重复全表 COUNT。"""
     w = " AND ".join(where + ["missing = 0"])
@@ -685,7 +713,7 @@ def restore_playlist(snap: Dict[str, Any]) -> int:
     raw_id = snap.get("id")
     pid = int(raw_id) if str(raw_id).isdigit() else None
     ids = [int(x) for x in (snap.get("track_ids") or []) if str(x).isdigit()]
-    global _WRITE_GEN
+    global _WRITE_GEN, _CATALOG_GEN
     with _LOCK:
         c = conn()
         try:
@@ -727,6 +755,7 @@ def restore_playlist(snap: Dict[str, Any]) -> int:
             c.rollback()
             raise
         _WRITE_GEN += 1
+        _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
     return new_id
 

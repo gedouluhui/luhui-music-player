@@ -7,7 +7,7 @@ import hashlib
 import json
 import sys
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -21,6 +21,8 @@ def files(root: Path):
         if not path.is_file() or path.name == MANIFEST:
             continue
         relative = path.relative_to(root).as_posix()
+        if "__pycache__" in PurePosixPath(relative).parts or path.suffix.lower() == ".pyc":
+            continue
         if _forbidden(relative):
             raise ValueError(f"forbidden package file: {relative}")
         yield relative, path

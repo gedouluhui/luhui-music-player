@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI;
@@ -85,6 +86,7 @@ public sealed partial class MainWindow : Window
     private bool _syncingSort;
     private ScrollViewer? _azScroll;
     private AzLetter? _azActive;
+    private int _azGeneration;
 
     private readonly List<LyricLine> _lyricLines = new();
     private ScrollViewer? _lyricScroll;
@@ -1501,15 +1503,27 @@ public sealed partial class MainWindow : Window
     {
         var all = new List<Track>();
         string? cursor = null;
-        do
+        var restarted = false;
+        while (true)
         {
             var separator = path.Contains('?') ? "&" : "?";
             var url = path + separator + "limit=1000";
             if (!string.IsNullOrEmpty(cursor)) url += "&cursor=" + Uri.EscapeDataString(cursor);
-            var page = await _api!.GetAsync<TracksResponse>(url);
-            all.AddRange(page.Items.Select(Unify));
-            cursor = page.NextCursor;
-        } while (!string.IsNullOrEmpty(cursor));
+            try
+            {
+                var page = await _api!.GetAsync<TracksResponse>(url);
+                all.AddRange(page.Items.Select(Unify));
+                cursor = page.NextCursor;
+                if (string.IsNullOrEmpty(cursor)) break;
+            }
+            catch (HttpRequestException ex) when (!restarted && ex.Message.Contains("409")
+                                                   && ex.Message.Contains("cursor_stale"))
+            {
+                all.Clear();
+                cursor = null;
+                restarted = true;
+            }
+        }
         foreach (var track in all) PrepareTrack(track);
         return all;
     }
@@ -1631,6 +1645,7 @@ public sealed partial class MainWindow : Window
             AzRail.ItemsSource = null;
             _azActive = null;
             _azMode = false;
+            _azGeneration++;
         }
         try
         {
@@ -1786,6 +1801,7 @@ public sealed partial class MainWindow : Window
         else
         {
             _azMode = false;
+            _azGeneration++;
             _azTracks.Clear();
             _azLetters.Clear();
             AzRail.ItemsSource = null;
@@ -1796,7 +1812,9 @@ public sealed partial class MainWindow : Window
     private async Task LoadAzDataAsync()
     {
         // A–Z 只常驻 27 个计数块；曲目按字母块懒加载，不再把整库对象留在内存。
+        var generation = ++_azGeneration;
         var index = await _api!.GetAsync<IndexResponse>("index");
+        if (generation != _azGeneration || _viewMode != "songs") return;
         var byLetter = index.Blocks
             .GroupBy(b => b.Letter)
             .ToDictionary(g => g.Key, g => g.First());
@@ -1811,13 +1829,15 @@ public sealed partial class MainWindow : Window
         _azActive = null;
         AzRail.ItemsSource = _azLetters;
         var first = letters.FirstOrDefault(l => l.Count > 0);
-        if (first is not null) await LoadAzLetterAsync(first);
+        if (first is not null) await LoadAzLetterAsync(first, generation);
     }
 
-    private async Task LoadAzLetterAsync(AzLetter letter)
+    private async Task LoadAzLetterAsync(AzLetter letter, int? generation = null)
     {
+        var request = generation ?? ++_azGeneration;
         var tracks = await LoadAllTracksAsync(
             $"tracks?order=az&letter={Uri.EscapeDataString(letter.Letter)}");
+        if (request != _azGeneration || _viewMode != "songs") return;
         _azTracks = tracks;
         _subPrefix = $"A–Z · {letter.Letter} · ";
         SetAzActive(letter);
@@ -4339,6 +4359,7 @@ public sealed partial class MainWindow : Window
         _azLetters.Clear();
         AzRail.ItemsSource = null;
         _azMode = false;
+        _azGeneration++;
         try
         {
             _boot = await _api!.GetAsync<BootstrapResponse>("bootstrap");

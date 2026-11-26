@@ -32,8 +32,10 @@ python tools/diagnostic_bundle.py --output diag.zip
 
 ## 签名与更新
 
-生产证书由发布者通过安全环境变量提供，仓库不保存私钥。`packaging/sign_package.ps1` 使用 `signtool`；`sp/update.py` 校验 SHA256、Authenticode 与可选发布者证书指纹，并校验 `luhui-update-1` 清单。未签名包只允许显式开发模式，不允许生产静默安装。原生 `UpdateService` 只通过带令牌的 `update/stage` 与 `update/apply` 接口操作；应用目录必须由后端环境变量 `SALTPLAYER_INSTALL_DIR` 明确授权。
+生产证书由发布者通过安全环境变量提供，仓库不保存私钥。EXE/MSIX 使用 `packaging/sign_package.ps1` 与 Authenticode；便携 ZIP 使用 `packaging/sign_release_manifest.py` 生成分离的 RSA-SHA256 `luhui-release-1` 清单。构建时设置 `SALTPLAYER_RELEASE_PRIVATE_KEY` 与 `SALTPLAYER_RELEASE_PUBLISHER` 即自动签名；签名工具需要 OpenSSL。客户端通过 `SALTPLAYER_RELEASE_PUBLIC_KEY` 固定 PEM 公钥，验证包哈希、版本、发布者与 `key_id`，ZIP 内部清单只用于完整性，不作为来源证明。未签名包只允许显式开发模式。
+
+原生 `UpdateService` 只调用带令牌的 `update/prepare`：后端验证并暂存包，写出进程外助手作业。助手等待原生主程序退出后才替换目录，随后重启新版本。应用目录必须由后端环境变量 `SALTPLAYER_INSTALL_DIR` 明确授权。`update/apply` 保留给已停止应用的显式维护流程，运行中的壳不会走它。
 
 ## 回滚
 
-便携更新先校验 ZIP 清单并解压到同卷暂存目录，再原子替换应用目录；第二步失败时自动把上一版本移回。成功后保留 `install.rollback-*` 副本供人工恢复。数据库升级前自动在线备份，恢复前执行 integrity check。Windows 正在运行的文件可能阻止目录替换；此时更新安全失败并保留旧版本，不会半写。
+便携更新由进程外助手先校验 ZIP 与分离签名清单，解压到同卷暂存目录，再原子替换应用目录；第二步失败时自动把上一版本移回。成功后保留 `install.rollback-*` 副本供人工恢复，并把结果写入 `updates/*.result.json`。数据库升级前自动在线备份，恢复前执行 integrity check。主程序未在 30 秒内退出、助手启动失败或目录仍被占用时，更新安全失败并保留旧版本，不会半写。
