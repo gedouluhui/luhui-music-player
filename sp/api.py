@@ -659,10 +659,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/playlists":
             return self._json({"ok": True, "items": db.list_playlists()})
         if path == "/api/favorites":
-            limit, offset = _paging(q)
+            limit, offset, truncated, fingerprint = _track_page(q)
             rows = db.favorite_rows(limit, offset, db.list_cols())
             cnt = db.query_one("SELECT COUNT(*) AS n FROM favorites")
-            return self._json({"ok": True, "items": rows, "total": int(cnt["n"]) if cnt else 0})
+            total = int(cnt["n"]) if cnt else 0
+            next_cursor = (_track_cursor(offset + len(rows), fingerprint)
+                           if offset + len(rows) < total else None)
+            return self._json({"ok": True, "items": rows, "total": total,
+                               "next_cursor": next_cursor, "truncated": truncated})
         if path == "/api/history":
             n = int(q.get("limit") or 60)
             return self._json({"ok": True, "items": db.recent_rows(n, db.list_cols())})
@@ -670,11 +674,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, **self._queue()})
         if path.startswith("/api/playlist/"):
             pid = int(re.findall(r"\d+", path)[-1])
-            limit, offset = _paging(q)
+            limit, offset, truncated, fingerprint = _track_page(q)
             rows = db.playlist_tracks(pid, limit, offset, db.list_cols("t."))
-            # total 是给前端分页用的：没有它它就没法判断「翻到底了没」，
-            # 只能靠「这页返回空」才知道结束 —— 那样最后一屏总要多点一次。
-            return self._json({"ok": True, "items": rows, "total": db.playlist_count(pid)})
+            total = db.playlist_count(pid)
+            next_cursor = (_track_cursor(offset + len(rows), fingerprint)
+                           if offset + len(rows) < total else None)
+            return self._json({"ok": True, "items": rows, "total": total,
+                               "next_cursor": next_cursor, "truncated": truncated})
         if path.startswith("/api/track/"):
             tid = int(re.findall(r"\d+", path)[-1])
             t = db.get_track(tid)
@@ -922,8 +928,9 @@ class Handler(BaseHTTPRequestHandler):
             sql_order = DEFAULT_ORDER_LIST
         else:
             sql_order = _ORDER_MAP.get(order, _ORDER_MAP["default"])
-        if q.get("dir", "asc").lower() == "desc" and sql_order not in (DEFAULT_ORDER_LIST,
-                                                                       _ORDER_MAP["default"]):
+        if (q.get("dir", "asc").lower() == "desc"
+                and sql_order not in (DEFAULT_ORDER_LIST, _ORDER_MAP["default"])
+                and not sql_order.upper().endswith(" DESC")):
             sql_order += " DESC"
         limit, offset, truncated, fingerprint = _track_page(q)
         cols = db.TRACK_COLUMNS if full else db.list_cols()

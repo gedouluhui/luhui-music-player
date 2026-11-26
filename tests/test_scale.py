@@ -89,6 +89,21 @@ class TestScalePagination(unittest.TestCase):
         self.assertTrue(result["truncated"])
         self.assertIn("next_cursor", result)
 
+    def test_descending_sort_does_not_duplicate_sql_direction(self):
+        result = self.get("/api/tracks?order=bitrate&dir=desc&limit=20")
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["items"]), 20)
+
+    def test_favorites_use_the_same_cursor_contract(self):
+        db.write("INSERT INTO favorites(track_id, added_at) SELECT id, added_at FROM tracks ORDER BY id LIMIT 250")
+        first = self.get("/api/favorites?limit=200")
+        self.assertIn("next_cursor", first)
+        cursor = urllib.parse.quote(first["next_cursor"], safe="")
+        second = self.get("/api/favorites?limit=200&cursor=" + cursor)
+        self.assertEqual(len(first["items"]), 200)
+        self.assertEqual(len(second["items"]), 50)
+        self.assertNotEqual(first["items"][-1]["id"], second["items"][0]["id"])
+
     def test_server_side_search_returns_only_matching_rows(self):
         result = self.get("/api/tracks?q=Song%2001199&limit=200")
         self.assertEqual(result["total"], 1)

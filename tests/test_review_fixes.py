@@ -408,6 +408,17 @@ class TestA4FrontendErrorNotice(unittest.TestCase):
         self.assertEqual(got["kind"], "err")
 
 
+class TestFrontendCursorPaging(unittest.TestCase):
+    def test_cursor_url_preserves_query_and_encodes_token(self) -> None:
+        got = _js_with_function(
+            "function trackPageUrl(url, cursor) {", "const FETCH_PAGE = 1000; var __out;", """
+            __out = [
+              trackPageUrl('tracks?q=abc', null),
+              trackPageUrl('tracks', 'abc+/=')
+            ];""")
+        self.assertEqual(got, ["tracks?q=abc&limit=1000", "tracks?limit=1000&cursor=abc%2B%2F%3D"])
+
+
 def _reader_engine(path: Path, duration: float = 10.0) -> audioplay.NativeEngine:
     eng = audioplay.NativeEngine()
     eng._gen = 0
