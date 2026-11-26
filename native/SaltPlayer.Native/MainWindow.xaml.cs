@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window
 
     private BackendService? _backend;
     private ApiClient? _api;
+    private LibraryCatalog? _catalog;
     private PlayerService? _player;
     private BootstrapResponse? _boot;
 
@@ -165,6 +166,11 @@ public sealed partial class MainWindow : Window
         SetLyricSize.Minimum = 75;
 
         TrackList.ItemsSource = _view;
+        TrackList.Loaded += (_, _) =>
+        {
+            var scroll = FindScrollViewer(TrackList);
+            if (scroll is not null) scroll.ViewChanged += TrackScroll_ViewChanged;
+        };
         AlbumGrid.ItemsSource = _albumsAll;
         ArtistGrid.ItemsSource = _artistsAll;
         CategoryGrid.ItemsSource = _categories;
@@ -665,6 +671,7 @@ public sealed partial class MainWindow : Window
             _api = new ApiClient();
             _api.Attach(_backend.BaseUrl, _backend.ApiToken);
             AppServices.Api = _api;
+            _catalog = new LibraryCatalog(_api);
             Trace("backend " + _backend.BaseUrl);
 
             SetBootStatus("正在读取曲库…");
@@ -711,7 +718,7 @@ public sealed partial class MainWindow : Window
             }
             if (_set.DesktopLyric) ShowMiniLyrics(persist: false);
 
-            Trace($"library tracks={_allTracks.Count} albums={_albumsAll.Count} artists={_artistsAll.Count} recent={_recent.Count}");
+            Trace($"library tracks={_boot.Stats.Tracks} loaded={_allTracks.Count} albums={_albumsAll.Count} artists={_artistsAll.Count} recent={_recent.Count}");
             _ready = true;
             HideBoot();
             await GoToAsync("home");
@@ -1498,7 +1505,7 @@ public sealed partial class MainWindow : Window
     private async Task LoadLibraryAsync()
     {
         var api = _api!;
-        var tracksTask = api.GetAsync<TracksResponse>("tracks?limit=5000&order=default");
+        var tracksTask = api.GetAsync<TracksResponse>("tracks?limit=200&order=default");
         var albumsTask = api.GetAsync<AlbumsResponse>("albums?limit=5000");
         var artistsTask = api.GetAsync<ArtistsResponse>("artists?limit=5000");
         var recentTask = api.GetAsync<TracksResponse>("history?limit=12");
@@ -1537,6 +1544,23 @@ public sealed partial class MainWindow : Window
         ArtistGrid.ItemsSource = _artistsAll;
 
         SyncHero();
+    }
+
+    private async Task<List<Track>> LoadAllTracksAsync(string path)
+    {
+        var all = new List<Track>();
+        string? cursor = null;
+        do
+        {
+            var separator = path.Contains('?') ? "&" : "?";
+            var url = path + separator + "limit=1000";
+            if (!string.IsNullOrEmpty(cursor)) url += "&cursor=" + Uri.EscapeDataString(cursor);
+            var page = await _api!.GetAsync<TracksResponse>(url);
+            all.AddRange(page.Items.Select(Unify));
+            cursor = page.NextCursor;
+        } while (!string.IsNullOrEmpty(cursor));
+        foreach (var track in all) PrepareTrack(track);
+        return all;
     }
 
     private Track Unify(Track t)
@@ -1761,7 +1785,8 @@ public sealed partial class MainWindow : Window
     private void ShowSongs()
     {
         _viewMode = "songs";
-        _base = _azMode && _azTracks.Count > 0 ? _azTracks : _allTracks;
+        _base = _azMode && _azTracks.Count > 0 ? _azTracks : (_catalog?.Items.ToList() ?? _allTracks);
+        if (!_azMode && _catalog is not null) TrackList.ItemsSource = _catalog.Items;
         _context = "所有歌曲";
         _subPrefix = _azMode ? "A–Z · " : "";
         _backTarget = "home";
@@ -1807,14 +1832,22 @@ public sealed partial class MainWindow : Window
 
     private async Task LoadAzDataAsync()
     {
-        var tracksTask = _api!.GetAsync<TracksResponse>("tracks?limit=5000&order=az");
-        var indexTask = _api!.GetAsync<IndexResponse>("index");
-        await Task.WhenAll(tracksTask, indexTask);
+        var all = new List<Track>();
+        string? cursor = null;
+        do
+        {
+            var url = "tracks?limit=1000&order=az";
+            if (!string.IsNullOrEmpty(cursor)) url += "&cursor=" + Uri.EscapeDataString(cursor);
+            var page = await _api!.GetAsync<TracksResponse>(url);
+            all.AddRange(page.Items.Select(Unify));
+            cursor = page.NextCursor;
+        } while (!string.IsNullOrEmpty(cursor));
 
-        _azTracks = tracksTask.Result.Items.Select(Unify).ToList();
+        var index = await _api!.GetAsync<IndexResponse>("index");
+        _azTracks = all;
         foreach (var t in _azTracks) PrepareTrack(t);
 
-        var byLetter = indexTask.Result.Blocks
+        var byLetter = index.Blocks
             .GroupBy(b => b.Letter)
             .ToDictionary(g => g.Key, g => g.First());
         var letters = new List<AzLetter>(27);
@@ -1910,11 +1943,9 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowFavoritesAsync()
     {
-        var r = await _api!.GetAsync<TracksResponse>("favorites?limit=5000");
         _favorites.Clear();
-        _favorites.AddRange(r.Items.Select(Unify));
-        foreach (var t in _favorites) PrepareTrack(t);
-        _favCount = r.Total > 0 ? r.Total : _favorites.Count;
+        _favorites.AddRange(await LoadAllTracksAsync("favorites"));
+        _favCount = _favorites.Count;
         NavFavCount.Text = _favCount.ToString("N0");
 
         _viewMode = "favorites";
@@ -1946,12 +1977,14 @@ public sealed partial class MainWindow : Window
 
     private async Task StartRadioAsync()
     {
-        if (_allTracks.Count == 0)
+        var r = await _api!.GetAsync<TracksResponse>("tracks?order=random&limit=80");
+        if (r.Items.Count == 0)
         {
             ShowToast("曲库是空的，先添加音乐文件夹");
             return;
         }
-        var picks = _allTracks.OrderBy(_ => Random.Shared.Next()).Take(80).ToList();
+        var picks = r.Items.Select(Unify).ToList();
+        foreach (var track in picks) PrepareTrack(track);
         _viewMode = "radio";
         _base = picks;
         _context = "随意电台";
@@ -2057,12 +2090,10 @@ public sealed partial class MainWindow : Window
     private async Task ShowCategoryTracksAsync(CategoryInfo category)
     {
         var url = category.Kind == "folder"
-            ? "tracks?limit=5000&order=default&folder=" + Uri.EscapeDataString(category.Key)
-            : "tracks?limit=5000&order=album&genre=" + Uri.EscapeDataString(category.Key);
-        var r = await _api!.GetAsync<TracksResponse>(url);
+            ? "tracks?order=default&folder=" + Uri.EscapeDataString(category.Key)
+            : "tracks?order=album&genre=" + Uri.EscapeDataString(category.Key);
         _viewMode = category.Kind == "folder" ? "folder" : "genre";
-        _base = r.Items.Select(Unify).ToList();
-        foreach (var t in _base) PrepareTrack(t);
+        _base = await LoadAllTracksAsync(url);
         _context = category.Title;
         _subPrefix = "";
         _backTarget = category.Kind == "folder" ? "folders" : "genres";
@@ -2089,13 +2120,11 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowAlbumAsync(AlbumInfo album)
     {
-        var url = "tracks?limit=5000&order=album" +
+        var url = "tracks?order=album" +
                   "&album=" + Uri.EscapeDataString(album.Album) +
                   "&group_artist=" + Uri.EscapeDataString(album.ArtistText);
-        var r = await _api!.GetAsync<TracksResponse>(url);
         _viewMode = "album";
-        _base = r.Items.Select(Unify).ToList();
-        foreach (var t in _base) PrepareTrack(t);
+        _base = await LoadAllTracksAsync(url);
         _context = album.Album;
         _subPrefix = album.Year is > 0 ? $"{album.ArtistText} · {album.Year} · " : $"{album.ArtistText} · ";
         _backTarget = "albums";
@@ -2111,11 +2140,9 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowArtistAsync(ArtistInfo artist)
     {
-        var url = "tracks?limit=5000&order=album&group_artist=" + Uri.EscapeDataString(artist.Name);
-        var r = await _api!.GetAsync<TracksResponse>(url);
+        var url = "tracks?order=album&group_artist=" + Uri.EscapeDataString(artist.Name);
         _viewMode = "artist";
-        _base = r.Items.Select(Unify).ToList();
-        foreach (var t in _base) PrepareTrack(t);
+        _base = await LoadAllTracksAsync(url);
         _context = artist.Name;
         _subPrefix = $"{artist.Albums:N0} 张专辑 · ";
         _backTarget = "artists";
@@ -2130,11 +2157,9 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowPlaylistAsync(PlaylistInfo playlist)
     {
-        var r = await _api!.GetAsync<TracksResponse>($"playlist/{playlist.Id}?limit=5000");
         _viewMode = "playlist";
         _playlistId = playlist.Id;
-        _base = r.Items.Select(Unify).ToList();
-        foreach (var t in _base) PrepareTrack(t);
+        _base = await LoadAllTracksAsync($"playlist/{playlist.Id}");
         _context = playlist.Name;
         _subPrefix = "";
         _backTarget = string.IsNullOrEmpty(_activeNav) ? "home" : _activeNav;
@@ -2221,6 +2246,11 @@ public sealed partial class MainWindow : Window
 
     private void RefreshTracks()
     {
+        if (_viewMode == "songs" && !_azMode && _catalog is not null)
+        {
+            _ = RefreshSongCatalogAsync();
+            return;
+        }
         var term = SearchBox.Text.Trim();
         IEnumerable<Track> seq = _base;
         if (term.Length > 0)
@@ -2243,6 +2273,67 @@ public sealed partial class MainWindow : Window
             ? $"{_subPrefix}{list.Count:N0} / {_base.Count:N0} 首"
             : $"{_subPrefix}{list.Count:N0} 首";
         UpdateAzRail();
+    }
+
+    private async Task RefreshSongCatalogAsync()
+    {
+        if (_catalog is null) return;
+        try
+        {
+            await _catalog.LoadFirstPageAsync(SearchBox.Text.Trim(), _sortMode, _sortDesc);
+            if (_viewMode != "songs" || _azMode) return;
+            _base = _catalog.Items.ToList();
+            _view = _base;
+            foreach (var track in _view) PrepareTrack(track);
+            TrackList.ItemsSource = _catalog.Items;
+            TrackEmpty.Visibility = _view.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            TrackEmptyText.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
+                ? "这里还没有歌曲" : $"没有找到“{SearchBox.Text.Trim()}”";
+            ViewSub.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
+                ? $"{_subPrefix}{_catalog.Total:N0} 首"
+                : $"{_subPrefix}{_view.Count:N0} / {_catalog.Total:N0} 首";
+            UpdateAzRail();
+        }
+        catch (Exception ex)
+        {
+            ShowToast("曲库加载失败：" + ex.Message);
+        }
+    }
+
+    private async Task LoadMoreSongsAsync()
+    {
+        if (_catalog is null || _catalog.IsLoading || string.IsNullOrEmpty(_catalog.NextCursor)) return;
+        var before = _catalog.Items.Count;
+        try
+        {
+            await _catalog.LoadNextPageAsync();
+            if (_viewMode != "songs" || _azMode || _catalog.Items.Count == before) return;
+            foreach (var track in _catalog.Items.Skip(before)) PrepareTrack(track);
+            _base = _catalog.Items.ToList();
+            _view = _base;
+            ViewSub.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
+                ? $"{_subPrefix}{_catalog.Total:N0} 首"
+                : $"{_subPrefix}{_view.Count:N0} / {_catalog.Total:N0} 首";
+        }
+        catch (Exception ex)
+        {
+            ShowToast("继续加载失败：" + ex.Message);
+        }
+    }
+
+    private async Task EnsureSongCatalogCompleteAsync()
+    {
+        if (_catalog is null) return;
+        await RefreshSongCatalogAsync();
+        while (!string.IsNullOrEmpty(_catalog.NextCursor))
+            await LoadMoreSongsAsync();
+    }
+
+    private void TrackScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+    {
+        if (_viewMode != "songs" || _azMode || e.IsIntermediate || sender is not ScrollViewer scroll) return;
+        if (scroll.VerticalOffset + scroll.ViewportHeight >= scroll.ExtentHeight - 240)
+            _ = LoadMoreSongsAsync();
     }
 
     private IEnumerable<Track> SortTracks(IEnumerable<Track> seq) => _sortMode switch
@@ -3212,12 +3303,16 @@ public sealed partial class MainWindow : Window
     private async void PlayAll_Click(object sender, RoutedEventArgs e)
     {
         if (_player is null || _view.Count == 0) return;
+        if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
+        if (_view.Count == 0) return;
         await _player.PlayFromAsync(_view, 0, _context);
     }
 
     private async void Shuffle_Click(object sender, RoutedEventArgs e)
     {
         if (_player is null || _view.Count == 0) return;
+        if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
+        if (_view.Count == 0) return;
         await _player.SetPlayModeAsync("shuffle");
         var shuffled = _view.OrderBy(_ => Random.Shared.Next()).ToList();
         await _player.PlayFromAsync(shuffled, 0, _context);

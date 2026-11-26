@@ -1,6 +1,7 @@
 // Test-only adapters for platform scheduling and HTTP. PlayerService and NativeState
 // are compiled from their production sources. No WinUI window or audio device opens.
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Microsoft.UI.Dispatching
 {
@@ -26,8 +27,8 @@ namespace SaltPlayer.Native.Models
 {
     public sealed class Track
     {
-        public long Id { get; set; }
-        public double? Duration { get; set; }
+        [JsonPropertyName("id")] public long Id { get; set; }
+        [JsonPropertyName("duration")] public double? Duration { get; set; }
         public bool Favorite { get; set; }
         public bool IsPlaying { get; set; }
     }
@@ -38,6 +39,14 @@ namespace SaltPlayer.Native.Models
         public string PlayMode { get; set; } = "normal";
         public bool ResumeOnStart { get; set; }
         public long? LastTrack { get; set; }
+    }
+    public sealed class TracksResponse
+    {
+        [JsonPropertyName("ok")] public bool Ok { get; set; }
+        [JsonPropertyName("items")] public List<Track> Items { get; set; } = new();
+        [JsonPropertyName("total")] public int Total { get; set; }
+        [JsonPropertyName("next_cursor")] public string? NextCursor { get; set; }
+        [JsonPropertyName("truncated")] public bool Truncated { get; set; }
     }
     public sealed class QueueResponse
     {

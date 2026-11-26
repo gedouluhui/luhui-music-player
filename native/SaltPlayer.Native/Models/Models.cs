@@ -335,6 +335,8 @@ public sealed class TracksResponse
     [JsonPropertyName("ok")] public bool Ok { get; set; }
     [JsonPropertyName("items")] public List<Track> Items { get; set; } = new();
     [JsonPropertyName("total")] public int Total { get; set; }
+    [JsonPropertyName("next_cursor")] public string? NextCursor { get; set; }
+    [JsonPropertyName("truncated")] public bool Truncated { get; set; }
 }
 
 public sealed class AlbumsResponse

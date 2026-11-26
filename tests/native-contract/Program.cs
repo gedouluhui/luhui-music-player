@@ -185,6 +185,26 @@ Test("offline polling stops playback instead of leaving a frozen playing state",
     Check(player.LastError?.Contains("无响应") == true, "offline state was not surfaced");
 });
 
+Test("library catalog loads cursor pages without materializing the full library", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    api.Handler = (_, path, _) =>
+    {
+        var offset = path.Contains("cursor=c2") ? 200 : 0;
+        var items = Enumerable.Range(offset + 1, 200)
+            .Select(id => new { id, title = "Song " + id }).ToArray();
+        return Task.FromResult(JsonSerializer.Serialize(new { ok = true, items, total = 1000,
+            next_cursor = offset == 0 ? "c2" : null, truncated = false }));
+    };
+    var catalog = new SaltPlayer.Native.Services.LibraryCatalog(api);
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 200 && catalog.Total == 1000, "first catalog page incomplete");
+    catalog.LoadNextPageAsync().GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 400 && catalog.NextCursor is null, "second catalog page incomplete");
+    Check(catalog.Items[0].Id == 1 && catalog.Items[199].Id == 200 && catalog.Items[200].Id == 201,
+        "cursor pages overlapped or skipped");
+});
+
 string? ProtocolError(string json)
 {
     var type = typeof(NativeState).Assembly.GetType("SaltPlayer.Native.Models.ApiProtocol");
