@@ -12,6 +12,12 @@ SPEC.loader.exec_module(MODULE)
 
 
 class TestNativeAuditGate(unittest.TestCase):
+    def test_prescan_requires_ok_result_and_populated_tracks(self):
+        self.assertFalse(MODULE.audit_scan_succeeded('{"ok": false, "tracks": 8}'))
+        self.assertFalse(MODULE.audit_scan_succeeded('{"ok": true, "tracks": 0}'))
+        self.assertFalse(MODULE.audit_scan_succeeded('not json'))
+        self.assertTrue(MODULE.audit_scan_succeeded('{"ok": true, "tracks": 8}'))
+
     def test_done_marker_and_all_core_screenshots_are_required(self):
         names = set(MODULE.REQUIRED_AUDIT_SHOTS)
         self.assertFalse(MODULE.ui_audit_passed("ready\naudit-done\n", {"01-home.png"}))

@@ -6,6 +6,7 @@ No window ever appears on the user's desktop, no audio is produced.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import re
 import shutil
@@ -32,12 +33,21 @@ user32.CreateDesktopW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.L
 user32.CloseDesktop.argtypes = (wintypes.HANDLE,)
 
 DESKTOP_ALL_ACCESS = 0x000F01FF
+EXPECTED_AUDIT_TRACKS = 8
 REQUIRED_AUDIT_SHOTS = (
     "01-home.png", "02-songs-top.png", "02b-songs-az.png", "02c-songs-az-jump.png",
     "03-songs-mid.png", "04-songs-fling.png", "05-search.png", "06-albums.png",
     "07-artists.png", "08b-folders.png", "08d-genres.png", "10-home-late.png",
     "11-settings.png", "12-queue.png",
 )
+
+
+def audit_scan_succeeded(stdout: str) -> bool:
+    try:
+        payload = json.loads([line for line in stdout.splitlines() if line.strip()][-1])
+        return payload.get("ok") is True and int(payload.get("tracks") or 0) >= EXPECTED_AUDIT_TRACKS
+    except (IndexError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+        return False
 
 
 def ui_audit_passed(trace_text: str, shot_names: set[str]) -> bool:
@@ -122,13 +132,15 @@ def main() -> int:
             scan_env = dict(os.environ, SALTPLAYER_DATA=str(data), PYTHONUTF8="1")
             scan = subprocess.run(
                 [sys.executable, "-c",
-                 "from sp import db, scanner; import sys; "
+                 "from sp import db, scanner; import sys, json; "
                  "lid=db.add_library(sys.argv[1], 'audit'); "
-                 "scanner.scan_library(lid, include_unsupported=True, force=True)",
+                 "result=scanner.scan_library(lid, include_unsupported=True, force=True); "
+                 "result['tracks']=db.stats()['tracks']; print(json.dumps(result))",
                  str(data)], cwd=str(ROOT.parent), env=scan_env,
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-            if scan.returncode != 0:
-                raise RuntimeError("audit library scan failed: " + scan.stderr[-2000:])
+            if scan.returncode != 0 or not audit_scan_succeeded(scan.stdout):
+                raise RuntimeError("audit library scan failed: "
+                                   + (scan.stdout[-2000:] + scan.stderr[-2000:]))
             print("audit library scanned")
 
     ui_audit = os.environ.get("SALTPLAYER_NATIVE_AUDIT") == "1"
