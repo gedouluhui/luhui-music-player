@@ -13,14 +13,14 @@ LuHui音乐播放器 以 **GNU General Public License v3.0** 发布（见 `LICEN
 | SciPy | 1.17.0 | BSD 3-Clause | EQ 双二阶滤波与重采样辅助。 |
 | mutagen | 1.48.1 | GPL 2.0-or-later | 标签/封面/内嵌歌词读取。 |
 | Pillow | 12.2.0 | MIT-CMU | 封面缩放与缓存。 |
-| PyAudioWPatch | 0.2.12.9 | MIT | WASAPI 共享/独占设备枚举与 PortAudio 回调。 |
+| PyAudioWPatch | 0.2.12.9 | Apache-2.0 | WASAPI 共享/独占设备枚举与 PortAudio 回调。 |
 | imageio-ffmpeg | 0.6.0 | BSD 2-Clause | 提供 FFmpeg 运行时，见下。 |
 
 ## 原生外壳
 
 | 组件 | 版本（开发机） | 许可 | 说明 |
 |---|---|---|---|
-| .NET 8 | 8.0.x | MIT | WinUI 3 应用运行时。 |
+| .NET 10 | 10.0.x | MIT | WinUI 3 应用运行时。 |
 | Windows App SDK | 1.8.260921001 | MIT | WinUI 3 控件、窗口与生命周期。 |
 | Microsoft.Windows.SDK.BuildTools | 10.0.26100.9457 | MIT | 构建工具。 |
 

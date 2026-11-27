@@ -869,6 +869,19 @@ def _loaded_engine():
     return e, log
 
 
+def test_prepare_next_decodes_head_without_device():
+    e = audioplay.NativeEngine()
+    e.stop()
+    p = first_real_audio_path()
+    if not p:
+        check("预解码夹具存在", False, "no track")
+        return
+    r = e.prepare_next(p, seconds=0.25, rate=44100, ch=2, speed=1.0)
+    check("下一首预解码返回帧数", r.get("ok") is True and r.get("frames", 0) > 0, str(r))
+    check("预解码只缓存下一首，不开设备", e._prefetch_path == p and e._stream is None and e._ex is None,
+          "path=%s" % e._prefetch_path)
+
+
 def test_seek_eof_generation():
     """离线复现 2026-10-12 真机（一次性服务器 57922）量到的事故：拖一次进度条＝本曲播完。
 
@@ -894,6 +907,9 @@ def test_seek_eof_generation():
     check("当代线程的真 EOF 仍能把播完判出来",
           st2["ended"] is True and st2["playing"] is False,
           "ended=%s playing=%s" % (st2["ended"], st2["playing"]))
+    # 真实设备回调/独占泵消费 EOF 后才写生命周期；state() 只负责展示。
+    with e._lock:
+        e._pull_locked(441)
     n = len(log)
     g2 = e._gen
     e.seek(40.0)                       # 已播完之后再拖
@@ -1076,6 +1092,16 @@ def test_seek_preserves_pause():
           (m._paused is True and sm["playing"] is False) is False,
           "注坏后 paused=%s playing=%s —— 没翻红说明这条尺是空的" % (m._paused, sm["playing"]))
     m._stop_evt.set()
+
+
+def test_eq_rebuilds_at_actual_output_rate():
+    e = audioplay.NativeEngine()
+    e.configure(rate=48000, gains_db=[6, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    before = e._sos.copy()
+    e._rebuild_eq_for_rate(44100)
+    check("EQ 记录实际输出采样率", e._sos_rate == 44100, str(e._sos_rate))
+    check("换输出率后 EQ 系数真的重算", not np.allclose(before, e._sos),
+          "coefficients unchanged")
 
 
 def test_eq_echo():
@@ -1473,9 +1499,14 @@ def _arm(e, rate=44100, ch=2, paused=False, ended=False, eof=False, priming=Fals
         e._consumed = 0
         e._underruns = 0
         e._gain, e._balance = 1.0, 0.0
+        e._rg_gain_db = 0.0
         e._sos, e._sos_state = None, None
+        e._sos_rate = 0
+        e._eq_applied = False
         e._loudness = False
         e._fade_in_frames, e._fade_in_sec = 0, 0.0
+        e._internal_fade_used = False
+        e._strict_bit_perfect = False
         e._speakers, e._speakers_amount = False, 0.35
         e._cf_zi, e._cf_hist = None, None
         # 限幅器/下混余量也必须归零：它们是 play() 才设置的，_arm 不摆就会被上一条测试
@@ -2615,6 +2646,27 @@ def test_exclusive_eof_grace():
         e.stop()
 
 
+def test_state_eof_view_does_not_preempt_pump():
+    """state() 可以展示 ended，但不能抢在泵/回调之前写生命周期。
+
+    若 state() 先把 _ended 置真，下一拍 _pull_locked() 只会返回 idle，独占泵的
+    EOF 宽限与释放分支永远看不到 kind=='eof'，队列播完会继续锁住设备。
+    """
+    e = audioplay.get()
+    e.stop()
+    try:
+        _arm(e, eof=True)
+        st = e.state()
+        check("EOF 展示态报 ended", st["ended"] is True, str(st))
+        check("state() 不提前写 _ended", e._ended is False, str(e._ended))
+        with e._lock:
+            _out, filled, kind = e._pull_locked(441)
+        check("泵仍能收到 EOF 并收口", kind == "eof" and filled == 0 and e._ended is True,
+              "kind=%s filled=%s ended=%s" % (kind, filled, e._ended))
+    finally:
+        e.stop()
+
+
 class _FakeShared:
     """假共享流：只回答「有没有被关掉」，不碰 PortAudio。"""
 
@@ -2737,9 +2789,10 @@ def test_bit_perfect_knobs():
         e._source_bits, e._source_ch = 24, 6
     ok, why = _bp(e, {"device_bit_perfect": True, "rate": e._rate, "bits": 16, "ch": 2,
                       "source_bits": 0, "source_rate": 44100, "source_ch": 0})
-    check("施工图明写 source_bits=0/source_ch=0 ⇒ 不许拿引擎里上一首的残值当答案",
-          ok is False and any("没量到" in r for r in why)
-          and not any("声道" in r for r in why), str(why))
+    check("施工图明写 source_bits=0/source_ch=0 ⇒ 两项都按未知阻塞，不拿上一首残值作答",
+          ok is False and any("源位深没量到" in r for r in why)
+          and any("源声道数没量到" in r for r in why)
+          and not any("24 位" in r or "5.1" in r for r in why), str(why))
     # EQ 那一条单独走（要的是「十段里真的挂了几节」这个真值，不是开关位）
     e.stop()
     _arm(e)
@@ -2749,6 +2802,28 @@ def test_bit_perfect_knobs():
     check("bit-perfect 判据抓得住：均衡器挂着二阶节", ok is False and "均衡器" in "".join(why),
           str(why))
     e.stop()
+
+
+def test_strict_bit_perfect_skips_internal_fade():
+    """严格逐位模式必须连 8ms 内部淡入也不加。"""
+    e = audioplay.NativeEngine()
+    check("严格模式内部淡入帧数为 0", e._anti_click_frames(44100, True) == 0)
+    check("普通模式保留内部淡入", e._anti_click_frames(44100, False) > 0)
+
+
+def test_internal_fade_invalidates_bit_perfect():
+    """内部防爆音淡入也是样本处理，不能从 bit-perfect 判据里隐身。"""
+    e = audioplay.get()
+    e.stop()
+    try:
+        _arm(e)
+        with e._lock:
+            e._internal_fade_used = True
+        ok, why = _bp(e)
+        check("内部淡入历史使 bit-perfect 翻为 false",
+              ok is False and any("内部" in reason for reason in why), str(why))
+    finally:
+        e.stop()
 
 
 def test_spectrum_live_in_exclusive():
@@ -3225,8 +3300,10 @@ def main():
     except Exception:
         pass
     test_eq_matches_frontend()
+    test_eq_rebuilds_at_actual_output_rate()
     test_eq_echo()
     test_atempo_chain()
+    test_prepare_next_decodes_head_without_device()
     test_seek_eof_generation()
     test_seek_join_window_eof()
     test_feed_generation_gate()
@@ -3263,8 +3340,11 @@ def main():
     test_exclusive_release_drains_fade()
     test_switch_fade_uses_waveform()
     test_exclusive_eof_grace()
+    test_state_eof_view_does_not_preempt_pump()
     test_shared_stream_reuse()
     test_bit_perfect_knobs()
+    test_strict_bit_perfect_skips_internal_fade()
+    test_internal_fade_invalidates_bit_perfect()
     test_spectrum_live_in_exclusive()
     test_exclusive_mutation_is_caught()
     test_hidden_ffmpeg_window()

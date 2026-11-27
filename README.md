@@ -5,6 +5,7 @@
 **Windows 本地音乐播放器：WinUI 3 原生外壳 + 本地 Python 音频服务 + WASAPI 输出。**
 
 <p>
+<img alt="ci" src="https://github.com/gedouluhui/luhui-music-player/actions/workflows/ci.yml/badge.svg">
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%201809%2B%20%2F%2011%20x64-lightgrey">
 <img alt="license" src="https://img.shields.io/badge/license-GPL--3.0-blue">
 <img alt="output" src="https://img.shields.io/badge/output-WASAPI%20shared%20%2F%20exclusive-informational">
@@ -25,15 +26,18 @@
 > 这是按椒盐音乐（Salt Player）的功能与交互**独立重写**的实现，
 > 不含椒盐音乐的任何代码或美术素材，与椒盐音乐官方无关。
 
+当前版本：**1.1.0**。
+
 ## 亮点
 
-- **原生外壳**：WinUI 3 / .NET 8，自绘标题栏、侧栏与播放条；不是套壳浏览器。
+- **原生外壳**：WinUI 3 / .NET 10 LTS，自绘标题栏、侧栏与播放条；不是套壳浏览器。
 - **本地音频服务**：Python 只监听 `127.0.0.1`，负责扫描建库、标签/封面/歌词、
   SQLite 与非原生引擎的播放控制。窗口与后端在同一台机器上，没有账号与云端。
 - **WASAPI 输出**：共享或独占；独占模式绕过系统混音器，可跟随源采样率做逐位直通，
   24 位源落进 16 位容器时才启用 TPDF 抖动。设备能力与是否真的 bit-perfect 由引擎逐项计算。
-- **十段均衡器 / 响度均衡 / 左右平衡 / 淡入 / 0.5–2× 变速**，原生档在服务端 DSP，
+- **十段均衡器 / 响度均衡 / ReplayGain / 左右平衡 / 淡入 / 0.5–2× 变速**，原生档在服务端 DSP，
   浏览器档走 WebAudio。
+- **原生 gapless 与 0–20 秒交叉淡化**：提前解码下一首头部，切歌不靠整页刷新。
 - **曲库**：增量扫描、专辑/艺术家/文件夹/流派、A–Z 拼音快跳、搜索、收藏、歌单、队列。
 - **歌词**：内嵌歌词、同名 `.lrc`、手动挂载；`[offset:]`、一行多时间标签、双语第二行；
   歌词页、播放条滚动歌词、全屏歌词、置顶桌面歌词小窗。
@@ -49,17 +53,17 @@
 
 ## 快速开始（源码）
 
-需要 **Windows 10 1809+ / 11 64 位** 与 **Python 3.10+**（开发机 3.12.3）。
+需要 **Windows 10 1809+ / 11 64 位** 与 **Python 3.12+**（开发机 3.12.3）。
 
 ```bat
 git clone https://github.com/gedouluhui/luhui-music-player.git
 cd luhui-music-player
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.lock
 ```
 
 ### 方式一：原生外壳（推荐）
 
-需要 .NET SDK 8 与 Windows App SDK（NuGet 自动还原）：
+需要 .NET SDK 10 与 Windows App SDK（NuGet 自动还原）：
 
 ```bat
 dotnet build native\SaltPlayer.Native\SaltPlayer.Native.csproj -c Release -p:Platform=x64
@@ -68,7 +72,7 @@ dotnet build native\SaltPlayer.Native\SaltPlayer.Native.csproj -c Release -p:Pla
 产物在：
 
 ```
-native\SaltPlayer.Native\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\LuHuiMusic.exe
+native\SaltPlayer.Native\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\LuHuiMusic.exe
 ```
 
 双击即可。外壳会自动在项目里找到 `salt_player.py` 与 `sp/`，用系统 Python 拉起本地服务；
@@ -100,7 +104,9 @@ PyQt5 + QtWebEngine 的旧外壳仍保留，方便在 Chromium 87 内核下调�
 ├─ library.sqlite3      曲库、歌单、收藏、播放记录
 ├─ settings.json        外观/播放/音频设备等设置
 ├─ server.port          当前后端监听的端口
-└─ crash.log            出过错才有的日志
+├─ logs/                原生与后端轮转日志
+├─ backups/             SQLite 在线备份
+└─ updates/             已验证的更新包与回滚副本
 ```
 
 目录名沿用旧标识 `SaltPlayerPro`，**升级不会迁移或清空已有曲库**。
@@ -108,6 +114,7 @@ PyQt5 + QtWebEngine 的旧外壳仍保留，方便在 Chromium 87 内核下调�
 
 设置 `SALTPLAYER_DATA` 可把数据根换到别处（测试与多实例隔离用）；
 `SALTPLAYER_BACKEND_DIR`、`SALTPLAYER_PYTHON` 可覆盖后端目录与解释器路径。
+原生壳接外部后端时设置 `SALTPLAYER_NATIVE_API=http://127.0.0.1:<port>`，并用 `SALTPLAYER_NATIVE_TOKEN`（或 `SALTPLAYER_API_TOKEN`）提供该后端的令牌；不会静默使用无令牌连接。便携更新另需 `SALTPLAYER_INSTALL_DIR` 授权安装目录、`SALTPLAYER_RELEASE_PUBLIC_KEY` 固定发布公钥。
 
 ## 结构
 
@@ -134,6 +141,7 @@ tools/                      示例曲库生成器与离线自检
 python tools\gen_demo.py       :: 重新生成 示例曲库（8 首全合成音频 + LRC + 封面）
 python tools\test_lyrics.py    :: LRC 解析检查（读 示例曲库）
 python tools\test_audioplay.py :: 原生引擎离线自检（DSP/环形缓冲/seek/独占协商；不开设备）
+python tools\run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs :: 完整门禁
 ```
 
 `test_audioplay.py` 会优先用曲库里的 FLAC/WAV；没有库时用临时生成的 WAV 夹具，
@@ -163,10 +171,19 @@ python native\run_native_hidden.py path\to\LuHuiMusic.exe
 FFmpeg 二进制不随本仓库提交：`imageio-ffmpeg` 在安装时提供运行时构建，
 其许可取决于具体构建（LGPL 2.1+ 或 GPL 2+）。
 
+## 文档
+
+- [架构](docs/architecture.md)
+- [音频](docs/audio.md)
+- [测试](docs/testing.md)
+- [无障碍](docs/accessibility.md)
+- [发布](docs/release.md)
+- [变更日志](CHANGELOG.md)
+
 ## 反馈
 
 提 [Issue](../../issues) 时请附：Windows 版本、播放器版本（或 commit）、声卡/驱动型号、
-是否开了独占模式，以及 `%LOCALAPPDATA%\SaltPlayerPro\crash.log`（出过错才有）。
+是否开了独占模式，以及 `%LOCALAPPDATA%\SaltPlayerPro\logs\` 下的最近日志。
 
 ---
 

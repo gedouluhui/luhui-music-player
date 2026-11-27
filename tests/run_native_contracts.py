@@ -18,7 +18,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "native/SaltPlayer.Native"
 PURE = ["Models/NativeState.cs", "Models/ApiProtocol.cs", "Models/NativePlaybackDecision.cs",
-        "Models/PlayerPresentation.cs", "Services/PlayerService.cs"]
+        "Models/PlayerPresentation.cs", "Models/TrackMetadata.cs", "Services/PlayerService.cs", "Services/LibraryCatalog.cs",
+        "Services/UpdateService.cs"]
 
 
 def main():

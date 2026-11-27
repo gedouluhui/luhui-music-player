@@ -5,22 +5,27 @@ no other network surface.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import sys
 import threading
 import time
 import urllib.parse
 from email.utils import formatdate
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import db, lyrics as lrc, metadata, playback, scanner
+from . import backup, db, lyrics as lrc, metadata, playback, scanner, update
 from . import audioplay, downmix
 from .protocol import protocol_manifest
 from .textidx import pinyin_initial
@@ -80,9 +85,11 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     #   native 档才有：独占/高解析直通、服务端均衡器/响度/平衡、目标采样率档位。
     "audio_engine": "chromium",
     "audio_device": None,            # WASAPI 输出设备 index；None=系统默认
+    "audio_device_id": None,         # 稳定 endpoint ID；热插拔后优先按 ID 解析
     # 独占 = 绕过系统混音器，直接把样本交给声卡。开不开由用户点（它会锁住整机声音），
     # 而「是不是真 bit-perfect」由引擎逐条算，见 sp/audioplay.py:_bit_perfect_locked。
     "audio_exclusive": False,
+    "audio_strict_bit_perfect": True,
     "audio_target_rate": 0,          # -1=跟随源(逐位直通) 0=固定为设备混音率 否则重采样到该 Hz
     # 抖动的适用面**只有**「源比设备容器深」那一档（24 位源落进 16 位独占容器）：
     # 那条路必然量化，不加 TPDF 就是把量化误差锁成与信号相关的失真（听感上是「发闷/谐波硬」）。
@@ -92,6 +99,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "audio_balance": 0.0,            # -1..1 等功率声像
     "audio_loudness": False,         # 响度均衡（把峰值归一到 0.95 的软 AGC）
     "audio_fade_in": 0.0,            # 淡入秒数
+    "replaygain_mode": "off",       # off | track | album
+    "replaygain_preamp": 0.0,       # dB，叠加到曲轨/专辑增益
     # 虚拟扬声器（耳机交叉馈电）：对侧声道延迟 0.3 ms、700 Hz 低通后混入，模拟前方音箱。
     # 不是多声道 HRTF/卷积环绕；amount=0 时 DSP 分支不执行（开关开着也不动样本）。
     "audio_speakers": False,
@@ -275,10 +284,77 @@ def _paging(q: Dict[str, Any], default: int = 0, cap: int = 5000) -> tuple:
     return max(0, min(limit, cap)), max(0, offset)
 
 
-# 列表默认排序：索引 idx_tracks_default_order 是 (missing, playable, artist, album,
-# disc_no, track_no)，所以这里去掉尾部 ", id"，让 ORDER BY 的列正好被索引覆盖，
-# SQLite 就不必再建 TEMP B-TREE 排序（深分页 0.5s → 见 tools/scale_after.log）。
-DEFAULT_ORDER_LIST = "artist, album, disc_no, track_no"
+TRACK_PAGE_DEFAULT = 200
+TRACK_PAGE_CAP = 1000
+
+
+def _track_cursor_fingerprint(q: Dict[str, Any]) -> str:
+    payload = {k: v for k, v in q.items() if k not in ("limit", "offset", "cursor")}
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+class _CursorError(ValueError):
+    pass
+
+
+class _CursorStale(_CursorError):
+    pass
+
+
+def _track_cursor(offset: int, fingerprint: str, generation: int, seed: int) -> str:
+    raw = json.dumps({"o": int(offset), "f": fingerprint, "g": int(generation), "s": int(seed)},
+                     separators=(",", ":")).encode("ascii")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _track_page(q: Dict[str, Any]) -> Tuple[int, int, bool, str, int, int]:
+    try:
+        requested = int(q.get("limit") or TRACK_PAGE_DEFAULT)
+    except (TypeError, ValueError):
+        requested = TRACK_PAGE_DEFAULT
+    limit = max(1, min(requested, TRACK_PAGE_CAP))
+    fingerprint = _track_cursor_fingerprint(q)
+    generation = db.catalog_gen()
+    seed = secrets.randbits(31) if q.get("order") == "random" else 0
+    try:
+        offset = int(q.get("offset") or 0)
+    except (TypeError, ValueError):
+        offset = 0
+    token = str(q.get("cursor") or "")
+    if token:
+        try:
+            pad = "=" * (-len(token) % 4)
+            data = json.loads(base64.urlsafe_b64decode(token + pad))
+            if not isinstance(data, dict):
+                raise ValueError("cursor payload")
+            if data.get("f") != fingerprint or int(data.get("g", -1)) != generation:
+                raise _CursorStale()
+            offset = max(0, int(data.get("o") or 0))
+            seed = int(data.get("s") or 0)
+            if not 0 <= seed < (1 << 31):
+                raise ValueError("cursor seed")
+        except _CursorStale:
+            raise
+        except Exception as exc:
+            raise _CursorError("invalid_cursor") from exc
+    return limit, max(0, offset), requested > TRACK_PAGE_CAP, fingerprint, generation, seed
+
+
+# 默认排序必须带唯一键 id 才能稳定翻页。SQLite 索引末项隐含 rowid，因此尾部 id
+# 仍可沿用 idx_tracks_default_order 的前缀，不必为了稳定性牺牲索引覆盖。
+DEFAULT_ORDER_LIST = "artist, album, disc_no, track_no, id"
+
+
+def _order_direction(sql_order: str, direction: str) -> str:
+    parts = [part.strip() for part in sql_order.split(",")]
+    if direction == "desc":
+        return ", ".join(part if part.upper().endswith(" DESC") else part + " DESC"
+                         for part in parts)
+    if direction == "asc":
+        return ", ".join(re.sub(r"\s+DESC$", "", part, flags=re.IGNORECASE)
+                         for part in parts)
+    return sql_order
 
 # 聚合视图缓存：albums / artists / genres / folders 四个页面每次进来都要把整张 tracks
 # 重跑一遍 GROUP BY。20k 首夹具上实测（tools/scale_after.log）分别是 44 / 34 / 21 / 48 ms，
@@ -361,16 +437,16 @@ def _where_from_args(args: Dict[str, Any]) -> Tuple[List[str], List[Any]]:
 
 
 _ORDER_MAP = {
-    "default": "artist, album, disc_no, track_no, id",
-    "title": "title COLLATE NOCASE",
-    "artist": "artist COLLATE NOCASE, album",
-    "album": "album COLLATE NOCASE, disc_no, track_no",
-    "added": "added_at DESC",
-    "played": "mtime DESC",
-    "duration": "duration DESC",
-    "year": "year DESC, album",
-    "size": "size DESC",
-    "bitrate": "bitrate DESC",
+    "default": DEFAULT_ORDER_LIST,
+    "title": "title COLLATE NOCASE, id",
+    "artist": "artist COLLATE NOCASE, album, id",
+    "album": "album COLLATE NOCASE, disc_no, track_no, id",
+    "added": "added_at DESC, id DESC",
+    "played": "mtime DESC, id DESC",
+    "duration": "duration DESC, id DESC",
+    "year": "year DESC, album, id DESC",
+    "size": "size DESC, id DESC",
+    "bitrate": "bitrate DESC, id DESC",
 }
 
 # A–Z 目录用：首字母分组的规范顺序（I/U/V 没有汉字取它们，# 兜底数字/符号/生僻字）。
@@ -418,10 +494,24 @@ def _az_order(w: List[str], v: List[Any], desc: bool = False) -> Dict[str, Any]:
 
 
 
+def resolve_audio_device(devices: List[Dict[str, Any]], device_id: Optional[str],
+                         legacy_index: Optional[int]) -> Optional[Dict[str, Any]]:
+    if device_id:
+        for device in devices:
+            if device.get("wasapi_id") == device_id:
+                return device
+    if legacy_index is not None:
+        for device in devices:
+            if device.get("index") == int(legacy_index):
+                return device
+    return next((d for d in devices if d.get("is_default")),
+                devices[0] if devices else None)
+
+
 class Handler(BaseHTTPRequestHandler):
     # Server 头只能按 latin-1 编码；中文品牌名写进去会让 send_response 直接抛
     # UnicodeEncodeError，连 500 都发不出去。这里固定用 ASCII 产品标识。
-    server_version = "LuHuiMusicPlayer/1.0"
+    server_version = "LuHuiMusicPlayer/1.1"
     protocol_version = "HTTP/1.1"
 
     # ------------------------------------------------------------- plumbing
@@ -473,13 +563,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "forbidden origin"}, 403)
                 return False
 
-        token = (os.environ.get("SALTPLAYER_API_TOKEN") or "").strip()
-        if not token:
-            return True
         parsed = urllib.parse.urlparse(self.path)
         if not parsed.path.startswith("/api/"):
             return True
+        if parsed.path == "/api/health":
+            return True
+        token = str(getattr(self.server, "api_token", "") or "").strip()
+        if not token:
+            self._json({"error": "api token unavailable"}, 503)
+            return False
         supplied = self.headers.get("X-Salt-Token") or ""
+        if not supplied:
+            cookie = SimpleCookie()
+            try:
+                cookie.load(self.headers.get("Cookie") or "")
+            except Exception:
+                cookie = SimpleCookie()
+            if "Salt-Token" in cookie:
+                supplied = cookie["Salt-Token"].value
         if (not supplied and self.command in ("GET", "HEAD")
                 and (parsed.path.startswith("/api/cover")
                      or parsed.path.startswith("/api/stream/"))):
@@ -528,13 +629,16 @@ class Handler(BaseHTTPRequestHandler):
         etag = '"%x-%x"' % (st.st_mtime_ns, st.st_size)
         last_mod = formatdate(st.st_mtime, usegmt=True)
         inm = (self.headers.get("If-None-Match") or "").strip()
+        extra = {"ETag": etag, "Last-Modified": last_mod,
+                 "X-Content-Type-Options": "nosniff"}
+        if target.name == "index.html":
+            token = str(getattr(self.server, "api_token", "") or "")
+            if token:
+                extra["Set-Cookie"] = f"Salt-Token={token}; HttpOnly; SameSite=Strict; Path=/"
         if inm and (inm == "*" or etag in [x.strip() for x in inm.split(",")]):
-            return self._send(304, b"", ctype, cache=cache,
-                              extra={"ETag": etag, "Last-Modified": last_mod})
+            return self._send(304, b"", ctype, cache=cache, extra=extra)
         data = target.read_bytes()
-        self._send(200, data, ctype, cache=cache,
-                   extra={"ETag": etag, "Last-Modified": last_mod,
-                          "X-Content-Type-Options": "nosniff"})
+        self._send(200, data, ctype, cache=cache, extra=extra)
 
     def _body(self) -> Dict[str, Any]:
         try:
@@ -575,6 +679,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._static(path)
         except BrokenPipeError:
             pass
+        except _CursorStale:
+            return self._json({"ok": False, "error": "cursor_stale"}, 409)
+        except _CursorError:
+            return self._json({"ok": False, "error": "invalid_cursor"}, 400)
         except Exception:
             # 详情只进本地 stderr 日志；响应里不回异常文本（可能带绝对路径/内部状态）。
             import traceback
@@ -588,6 +696,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(scanner.state_snapshot())
         if path == "/api/settings":
             return self._json({"ok": True, "settings": load_settings()})
+        if path == "/api/backup/status":
+            return self._json({"ok": True, "backups": backup.list_backups(),
+                               "integrity": backup.integrity_check(db.db_path())})
         if path == "/api/rtss":
             # 只读状态：设置页据此说明「为什么现在是兼容模式」，以及排除项装没装。
             from . import rtss as rtss_profile
@@ -598,7 +709,9 @@ class Handler(BaseHTTPRequestHandler):
                                "running": app_mod.rtss_running(),
                                "gpu": any(f in flags for f in app_mod.GPU_CHROMIUM_FLAGS)})
         if path == "/api/tracks":
-            return self._json(self._tracks(q))
+            with db.read_snapshot():
+                result = self._tracks(q)
+            return self._json(result)
         if path == "/api/index":
             return self._json(self._index(q))
         if path == "/api/albums":
@@ -618,10 +731,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/playlists":
             return self._json({"ok": True, "items": db.list_playlists()})
         if path == "/api/favorites":
-            limit, offset = _paging(q)
-            rows = db.favorite_rows(limit, offset, db.list_cols())
-            cnt = db.query_one("SELECT COUNT(*) AS n FROM favorites")
-            return self._json({"ok": True, "items": rows, "total": int(cnt["n"]) if cnt else 0})
+            with db.read_snapshot():
+                limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+                rows = db.favorite_rows(limit, offset, db.list_cols())
+                total = db.favorite_count()
+                next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
+                               if offset + len(rows) < total else None)
+                result = {"ok": True, "items": rows, "total": total,
+                          "next_cursor": next_cursor, "truncated": truncated}
+            return self._json(result)
         if path == "/api/history":
             n = int(q.get("limit") or 60)
             return self._json({"ok": True, "items": db.recent_rows(n, db.list_cols())})
@@ -629,11 +747,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, **self._queue()})
         if path.startswith("/api/playlist/"):
             pid = int(re.findall(r"\d+", path)[-1])
-            limit, offset = _paging(q)
-            rows = db.playlist_tracks(pid, limit, offset, db.list_cols("t."))
-            # total 是给前端分页用的：没有它它就没法判断「翻到底了没」，
-            # 只能靠「这页返回空」才知道结束 —— 那样最后一屏总要多点一次。
-            return self._json({"ok": True, "items": rows, "total": db.playlist_count(pid)})
+            with db.read_snapshot():
+                limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+                rows = db.playlist_tracks(pid, limit, offset, db.list_cols("t."))
+                total = db.playlist_count(pid)
+                next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
+                               if offset + len(rows) < total else None)
+                result = {"ok": True, "items": rows, "total": total,
+                          "next_cursor": next_cursor, "truncated": truncated}
+            return self._json(result)
         if path.startswith("/api/track/"):
             tid = int(re.findall(r"\d+", path)[-1])
             t = db.get_track(tid)
@@ -694,6 +816,63 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self._native_post(body))
         if path == "/api/settings":
             return self._json({"ok": True, "settings": save_settings(body.get("settings") or body)})
+        if path == "/api/backup/create":
+            try:
+                created = backup.create_backup()
+                return self._json({"ok": True, "path": str(created),
+                                   "backups": backup.list_backups()})
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 500)
+        if path == "/api/backup/restore":
+            try:
+                corrupt = backup.restore_backup(str(body.get("path") or ""))
+                return self._json({"ok": True, "corrupt_copy": str(corrupt)})
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+        if path == "/api/update/stage":
+            try:
+                staged = update.stage_update(str(body.get("path") or ""),
+                    str(body.get("sha256") or ""),
+                    allow_unsigned=bool(body.get("allow_unsigned", False)),
+                    publisher_thumbprint=(str(body["publisher_thumbprint"])
+                                          if body.get("publisher_thumbprint") else None),
+                    manifest=body.get("manifest") if isinstance(body.get("manifest"), dict) else None)
+                return self._json({"ok": True, "path": str(staged)})
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+        if path == "/api/update/prepare":
+            try:
+                allowed = os.environ.get("SALTPLAYER_INSTALL_DIR") or ""
+                requested = Path(str(body.get("install_dir") or "")).resolve()
+                if not allowed or os.path.normcase(str(requested)) != os.path.normcase(str(Path(allowed).resolve())):
+                    return self._json({"ok": False, "error": "install directory is not authorized"}, 403)
+                result = update.prepare_update(
+                    str(body.get("path") or ""), requested, str(body.get("sha256") or ""),
+                    parent_pid=int(body.get("parent_pid") or 0),
+                    allow_unsigned=bool(body.get("allow_unsigned", False)),
+                    publisher_thumbprint=(str(body["publisher_thumbprint"])
+                                          if body.get("publisher_thumbprint") else None),
+                    manifest=body.get("manifest") if isinstance(body.get("manifest"), dict) else None)
+                return self._json(result)
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+        if path == "/api/update/apply":
+            try:
+                allowed = os.environ.get("SALTPLAYER_INSTALL_DIR") or ""
+                requested = Path(str(body.get("install_dir") or "")).resolve()
+                if not allowed or os.path.normcase(str(requested)) != os.path.normcase(str(Path(allowed).resolve())):
+                    return self._json({"ok": False, "error": "install directory is not authorized"}, 403)
+                staged = Path(str(body.get("path") or "")).resolve()
+                staged.relative_to((data_root() / "updates").resolve())
+                result = update.apply_portable_update(
+                    staged, requested, str(body.get("sha256") or ""),
+                    allow_unsigned=bool(body.get("allow_unsigned", False)),
+                    publisher_thumbprint=(str(body["publisher_thumbprint"])
+                                          if body.get("publisher_thumbprint") else None),
+                    manifest=body.get("manifest") if isinstance(body.get("manifest"), dict) else None)
+                return self._json(result, 200 if result.get("ok") else 400)
+            except Exception as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
         if path == "/api/library/pick":
             want_file = bool(body.get("file"))
             fn = UI_HOOKS.get("pick_file" if want_file else "pick_folder")
@@ -741,7 +920,7 @@ class Handler(BaseHTTPRequestHandler):
                 bool(body.get("force")),
             ))
         if path == "/api/purge":
-            return self._json({"ok": True, "removed": db.purge_missing()})
+            return self._json({"ok": True, "removed": scanner.purge_missing_safe()})
         if path == "/api/excludes/add":
             r = db.add_blacklist(str(body.get("path") or "").strip().strip('"'))
             return self._json(r, 200 if r.get("ok") else 400)
@@ -873,27 +1052,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._tracks_az(q, w, v)
         order = q.get("order") or "default"
         full = _truthy(q.get("full"))
+        limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
         if order == "random":
-            sql_order = "RANDOM()"
+            # 种子随游标传递；同一轮翻页的随机序列必须可重复。
+            sql_order = f"((id * 2654435761 + {seed}) % 1000000007), id"
         elif order == "default" and not full:
-            # 列表投影（没有 path/embedded_lyrics）时把默认排序换成索引覆盖的那条，
-            # 深分页就不必把 20k 行大字段整个排一遍。取单条/要完整行时仍用原排序。
             sql_order = DEFAULT_ORDER_LIST
         else:
             sql_order = _ORDER_MAP.get(order, _ORDER_MAP["default"])
-        if q.get("dir", "asc").lower() == "desc" and sql_order not in (DEFAULT_ORDER_LIST,
-                                                                       _ORDER_MAP["default"]):
-            sql_order += " DESC"
-        limit = min(int(q.get("limit") or 0), 5000)
+        sql_order = _order_direction(sql_order, q.get("dir", "").lower())
         cols = db.TRACK_COLUMNS if full else db.list_cols()
-        rows = db.filter_tracks(w, v, limit, int(q.get("offset") or 0), sql_order, cols)
+        rows = db.filter_tracks(w, v, limit, offset, sql_order, cols)
         if _truthy(q.get("with_cover")):
             # 有图没图都给地址：没图时后端会按这首歌的专辑/艺人生成色块。
             # 前端因此不必再挂占位块，行高也不会因为图片到没到而跳。
             for r in rows:
                 r["art_url"] = f"/api/cover?track_id={r['id']}&size=thumb"
         total = db.track_count(w, v)
-        return {"ok": True, "items": rows, "total": total}
+        next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
+                       if offset + len(rows) < total else None)
+        return {"ok": True, "items": rows, "total": total,
+                "next_cursor": next_cursor, "truncated": truncated}
 
     def _tracks_az(self, q: Dict[str, str], w: List[str], v: List[Any]) -> Dict[str, Any]:
         """A–Z 目录那一页：按拼音首字母分组排好的整串，翻 offset/limit，或过滤到某个字母。
@@ -910,15 +1089,17 @@ class Handler(BaseHTTPRequestHandler):
         if letter:
             blk = next((b for b in m["blocks"] if b["letter"] == letter), None)
             ids = ids[blk["offset"]:blk["offset"] + blk["count"]] if blk else []
-        limit = min(int(q.get("limit") or 0), 5000)
-        offset = int(q.get("offset") or 0)
-        page = ids[offset:offset + limit] if limit else ids[offset:]
+        limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+        page = ids[offset:offset + limit]
         cols = db.TRACK_COLUMNS if _truthy(q.get("full")) else db.list_cols()
         rows = db.tracks_by_ids(page, cols)
         if _truthy(q.get("with_cover")):
             for r in rows:
                 r["art_url"] = f"/api/cover?track_id={r['id']}&size=thumb"
-        return {"ok": True, "items": rows, "total": len(ids)}
+        next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
+                       if offset + len(rows) < len(ids) else None)
+        return {"ok": True, "items": rows, "total": len(ids),
+                "next_cursor": next_cursor, "truncated": truncated}
 
     def _index(self, q: Dict[str, str]) -> Dict[str, Any]:
         """A–Z 目录的骨架：当前筛选下每个字母块的 {letter, offset, count} + 总数。
@@ -1165,11 +1346,26 @@ class Handler(BaseHTTPRequestHandler):
         # 实测 300 首从 551,744 B 降到约 178 B/行（约 53 KB）。
         items = [t for t in self._by_ids([int(x) for x in data.get("items", []) if str(x).isdigit()],
                                          db.list_cols())]
-        return {"queue": items, "index": data.get("index", 0), "context": data.get("context", ""),
-                "track_id": data.get("track"), "position": data.get("position", 0)}
+        alive_ids = [int(t["id"]) for t in items]
+        try:
+            current_id = int(data.get("track"))
+        except (TypeError, ValueError):
+            current_id = None
+        if current_id in alive_ids:
+            # 文件可能在保存后被删掉：按身份重定位，不能沿用过滤前的位置。
+            index = alive_ids.index(current_id)
+        else:
+            try:
+                index = int(data.get("index", 0) or 0)
+            except (TypeError, ValueError):
+                index = 0
+            index = min(max(index, 0), max(0, len(items) - 1))
+        return {"queue": items, "index": index, "context": data.get("context", ""),
+                "track_id": current_id, "position": data.get("position", 0)}
 
     def _save_queue(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        ids = [int(x) for x in body.get("items", []) if str(x).isdigit()][:5000]
+        # 队列是用户数据，不设静默截断；请求体已有 4 MiB 上限兜底。
+        ids = [int(x) for x in body.get("items", []) if str(x).isdigit()]
         db.set_meta("queue", {
             "items": ids,
             "index": int(body.get("index", 0) or 0),
@@ -1400,12 +1596,8 @@ class Handler(BaseHTTPRequestHandler):
             devs = audioplay.get().devices()
         except Exception:
             devs = []
-        chosen = None
-        if dev_idx is not None:
-            chosen = next((d for d in devs if d["index"] == int(dev_idx)), None)
-        if chosen is None:
-            chosen = next((d for d in devs if d.get("is_default")),
-                          devs[0] if devs else None)
+        chosen = resolve_audio_device(devs, s.get("audio_device_id"), dev_idx)
+        dev_idx = chosen.get("index") if chosen is not None else None
         mix_rate = int(chosen["rate"]) if chosen and chosen.get("rate") else 44100
         target = int(s.get("audio_target_rate") or 0)
         # 三档语义（界面上就是那三个选项）：
@@ -1425,7 +1617,8 @@ class Handler(BaseHTTPRequestHandler):
                 "device_name": (chosen or {}).get("name", ""),
                 "target_rate": target}
 
-    def _native_dsp(self, s: Dict[str, Any]) -> Dict[str, Any]:
+    def _native_dsp(self, s: Dict[str, Any],
+                    replaygain_db: Optional[float] = None) -> Dict[str, Any]:
         """把设置里的音质参数摊成引擎 configure() 的关键字（均衡器关＝十段全 0＝不滤波）。"""
         gains = [float(x) for x in (s.get("eq_gains") or [0.0] * 10)][:10]
         if not s.get("eq_enabled"):
@@ -1436,7 +1629,7 @@ class Handler(BaseHTTPRequestHandler):
         # 这一处是不是真的生效，不靠注释自证：tools/silence_gate.py 那把尺在开任何会出声
         # 的断言之前，从**这个实例**读 state().gain（原生档）或元素 volume（浏览器档）判。
         silent = playback.forced_silence() or bool(s.get("muted"))
-        return {
+        out = {
             "volume": 0.0 if silent else float(s.get("volume", 0.8)),
             "balance": float(s.get("audio_balance", 0.0) or 0.0),
             "gains_db": gains,
@@ -1450,6 +1643,22 @@ class Handler(BaseHTTPRequestHandler):
             # 「改了没反应、再改一次才生效」那种解释不清的延迟。
             "dither": bool(s.get("audio_dither")),
         }
+        if replaygain_db is not None:
+            out["replaygain_db"] = float(replaygain_db)
+        return out
+
+    @staticmethod
+    def _replaygain_db(s: Dict[str, Any], track: Dict[str, Any]) -> float:
+        mode = str(s.get("replaygain_mode") or "off").lower()
+        if mode not in ("track", "album"):
+            return 0.0
+        gain = float(track.get(f"replaygain_{mode}_gain") or 0.0)
+        peak = float(track.get(f"replaygain_{mode}_peak") or 0.0)
+        preamp = float(s.get("replaygain_preamp") or 0.0)
+        gain += preamp
+        if peak > 0 and gain > 0:
+            gain = min(gain, 20.0 * math.log10(0.98 / peak))
+        return max(-24.0, min(24.0, gain))
 
     def _native_post(self, body: Dict[str, Any]) -> Dict[str, Any]:
         eng = audioplay.get()
@@ -1472,6 +1681,18 @@ class Handler(BaseHTTPRequestHandler):
             # 按文件名比会把控制动作发给错误的那一首（seek/暂停被吞或作用错对象）。
             if t is not None and (not cur or not _same_path(str(t["path"]), cur)):
                 return {"ok": True, "ignored": "track_mismatch", **eng.state()}
+        if action == "prepare_next":
+            tid = int(body.get("track_id") or 0)
+            track = db.get_track(tid)
+            if not track or track.get("missing") or not os.path.isfile(track["path"]):
+                return {"ok": False, "error": "下一首曲目不存在"}
+            of = self._native_out_format()
+            crossfade = max(0.0, min(20.0, float(s.get("crossfade_sec") or 0.0)))
+            seconds = max(0.75, crossfade + 0.25) if crossfade > 0 else 0.75
+            current = eng.state() or {}
+            rate = int(current.get("rate") or of["rate"]) if current.get("mode") == "exclusive" else of["rate"]
+            return eng.prepare_next(track["path"], seconds=seconds, rate=rate,
+                                    ch=of["ch"], speed=playback.clamp_rate(s.get("rate")))
         if action == "play":
             tid = int(body.get("track_id") or 0)
             t = db.get_track(tid)
@@ -1480,7 +1701,8 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isfile(t["path"]):
                 return {"ok": False, "error": "文件不在：" + t["path"]}
             of = self._native_out_format()
-            eng.configure(rate=of["rate"], **self._native_dsp(s))
+            eng.configure(rate=of["rate"],
+                          **self._native_dsp(s, self._replaygain_db(s, t)))
             # speed 必须过服务端那把夹取（sp/playback.clamp_rate，和小窗外推同一把）：
             # 前端 applySettings 的 clamp 只管**元素**和**界面**，原生档出声的是这条 ffmpeg 流，
             # 以前这里直接把 settings.rate 原样递进去 —— 绕过界面塞 9 就真跑 9 倍，
@@ -1503,6 +1725,9 @@ class Handler(BaseHTTPRequestHandler):
                          exclusive_follow_source=of["exclusive_follow_source"],
                          speed=playback.clamp_rate(s.get("rate")),
                          source_peak=peak,
+                         strict_bit_perfect=bool(s.get("audio_strict_bit_perfect", True)),
+                         crossfade_sec=float(s.get("crossfade_sec") or 0.0),
+                         use_prefetch=bool(s.get("gapless", True) or s.get("crossfade_sec")),
                          **sf)
             if r.get("ok") is False:
                 # 「点了播放没声音」必须留下一条可查的原因。以前这条错误只回到前端，
@@ -1771,7 +1996,7 @@ def _version() -> str:
         from . import __version__
         return __version__
     except Exception:
-        return "1.0"
+        return "1.1"
 
 
 def find_free_port() -> int:
@@ -1814,6 +2039,8 @@ class Server:
             raise OSError(f"无法绑定本地端口: {e}") from e
         # server_address is the *real* port; it differs from bind_port when 0 was given.
         self.port = int(self.httpd.server_address[1])
+        self.api_token = (os.environ.get("SALTPLAYER_API_TOKEN") or secrets.token_urlsafe(32)).strip()
+        self.httpd.api_token = self.api_token
         self.thread: Optional[threading.Thread] = None
 
     @property

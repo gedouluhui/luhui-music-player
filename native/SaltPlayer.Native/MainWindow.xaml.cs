@@ -1,10 +1,12 @@
 using System.Diagnostics;
+using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.Win32;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -59,6 +61,7 @@ public sealed partial class MainWindow : Window
 
     private BackendService? _backend;
     private ApiClient? _api;
+    private LibraryCatalog? _catalog;
     private PlayerService? _player;
     private BootstrapResponse? _boot;
 
@@ -83,6 +86,7 @@ public sealed partial class MainWindow : Window
     private bool _syncingSort;
     private ScrollViewer? _azScroll;
     private AzLetter? _azActive;
+    private int _azGeneration;
 
     private readonly List<LyricLine> _lyricLines = new();
     private ScrollViewer? _lyricScroll;
@@ -91,6 +95,8 @@ public sealed partial class MainWindow : Window
     private int _lyricIndex = -1;
     private bool _lyricPlain;
     private bool _lyricOpen;
+    private bool _lyricsWasMaximized;
+    private RectInt32 _lyricsRestoreBounds;
     private bool _showTranslation = true;
     private bool _playbarLyric = true;
     private double _lyricOffset;
@@ -107,6 +113,8 @@ public sealed partial class MainWindow : Window
     private MediaSession? _media;
     private UISettings? _uiSettings;
     private string _theme = "dark";
+    private readonly DispatcherTimer _highContrastPoll = new() { Interval = TimeSpan.FromSeconds(2) };
+    private bool _lastHighContrast;
     private string _playbarLyricText = "";
     private RectInt32 _normalBounds;
     private bool _placementReady;
@@ -165,6 +173,11 @@ public sealed partial class MainWindow : Window
         SetLyricSize.Minimum = 75;
 
         TrackList.ItemsSource = _view;
+        TrackList.Loaded += (_, _) =>
+        {
+            var scroll = FindScrollViewer(TrackList);
+            if (scroll is not null) scroll.ViewChanged += TrackScroll_ViewChanged;
+        };
         AlbumGrid.ItemsSource = _albumsAll;
         ArtistGrid.ItemsSource = _artistsAll;
         CategoryGrid.ItemsSource = _categories;
@@ -336,18 +349,28 @@ public sealed partial class MainWindow : Window
         var scale = GetDpiForWindow(hwnd) / 96.0;
         if (scale <= 0 || double.IsNaN(scale)) scale = 1.0;
 
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
         var width = (int)Math.Round(WindowWidth * scale);
         var height = (int)Math.Round(WindowHeight * scale);
+        if (area is not null)
+        {
+            width = Math.Min(width, area.WorkArea.Width);
+            height = Math.Min(height, area.WorkArea.Height);
+        }
         AppWindow.ResizeClient(new SizeInt32(width, height));
 
         // 布局的最小可用宽度是 960 DIP（侧栏 268 + 内容 672），再窄页头与播放条就无处可退。
+        // 工作区本身更窄时（例如 1024px @125%）不能让最小宽度反过来把窗口顶出屏幕。
         if (AppWindow.Presenter is OverlappedPresenter presenter)
         {
-            presenter.PreferredMinimumWidth = (int)Math.Round(960 * scale);
-            presenter.PreferredMinimumHeight = (int)Math.Round(620 * scale);
+            presenter.PreferredMinimumWidth = area is null
+                ? (int)Math.Round(960 * scale)
+                : Math.Min((int)Math.Round(960 * scale), area.WorkArea.Width);
+            presenter.PreferredMinimumHeight = area is null
+                ? (int)Math.Round(620 * scale)
+                : Math.Min((int)Math.Round(620 * scale), area.WorkArea.Height);
         }
 
-        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
         if (area is not null)
         {
             var x = area.WorkArea.X + (area.WorkArea.Width - width) / 2;
@@ -378,83 +401,6 @@ public sealed partial class MainWindow : Window
             ExitRequested = ExitFromTray,
         };
         Trace("tray added=" + _tray.IsAdded);
-    }
-
-    private void InitThemeWatcher()
-    {
-        try
-        {
-            _uiSettings = new UISettings();
-            _uiSettings.ColorValuesChanged += (_, _) =>
-            {
-                if (_theme != "system") return;
-                // 系统主题事件在别的线程来，必须回 UI 线程改画刷。
-                DispatcherQueue.TryEnqueue(() =>
-                {
-                    if (_theme == "system") ApplyTheme("system");
-                });
-            };
-        }
-        catch
-        {
-            _uiSettings = null;
-        }
-    }
-
-    private void ApplyTheme(string theme)
-    {
-        _theme = theme is "light" or "system" ? theme : "dark";
-        var light = _theme == "light" || (_theme == "system" && SystemPrefersLight());
-        RootGrid.RequestedTheme = light ? ElementTheme.Light : ElementTheme.Dark;
-        ThemePalette.Apply(light);
-        NoiseLayer.Opacity = light ? 0.12 : 0.32;
-        ApplyTitleBarColors(light);
-        _mini?.ApplyTheme(light);
-        if (ComboTag(SetTheme) != _theme)
-        {
-            var guard = _settingsPopulating;
-            _settingsPopulating = true;
-            SelectByTag(SetTheme, _theme);
-            _settingsPopulating = guard;
-        }
-        Trace($"theme {_theme} light={light}");
-    }
-
-    private static bool SystemPrefersLight()
-    {
-        try
-        {
-            var value = Microsoft.Win32.Registry.GetValue(
-                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-                "AppsUseLightTheme", 0);
-            return value is int v && v != 0;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private void ApplyTitleBarColors(bool light)
-    {
-        var bar = AppWindow.TitleBar;
-        bar.ButtonBackgroundColor = Colors.Transparent;
-        bar.ButtonInactiveBackgroundColor = Colors.Transparent;
-        bar.ButtonHoverBackgroundColor = light
-            ? Color.FromArgb(0x16, 0x00, 0x00, 0x00)
-            : Color.FromArgb(0x1C, 0xFF, 0xFF, 0xFF);
-        bar.ButtonPressedBackgroundColor = light
-            ? Color.FromArgb(0x26, 0x00, 0x00, 0x00)
-            : Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF);
-        bar.ButtonForegroundColor = light
-            ? Color.FromArgb(0xFF, 0x56, 0x5D, 0x6B)
-            : Color.FromArgb(0xFF, 0xA7, 0xAE, 0xBC);
-        bar.ButtonInactiveForegroundColor = light
-            ? Color.FromArgb(0xFF, 0x9A, 0xA1, 0xAE)
-            : Color.FromArgb(0xFF, 0x5C, 0x64, 0x72);
-        bar.ButtonHoverForegroundColor = light
-            ? Color.FromArgb(0xFF, 0x19, 0x1C, 0x22)
-            : Color.FromArgb(0xFF, 0xF4, 0xF5, 0xF8);
     }
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
@@ -665,6 +611,7 @@ public sealed partial class MainWindow : Window
             _api = new ApiClient();
             _api.Attach(_backend.BaseUrl, _backend.ApiToken);
             AppServices.Api = _api;
+            _catalog = new LibraryCatalog(_api);
             Trace("backend " + _backend.BaseUrl);
 
             SetBootStatus("正在读取曲库…");
@@ -711,7 +658,7 @@ public sealed partial class MainWindow : Window
             }
             if (_set.DesktopLyric) ShowMiniLyrics(persist: false);
 
-            Trace($"library tracks={_allTracks.Count} albums={_albumsAll.Count} artists={_artistsAll.Count} recent={_recent.Count}");
+            Trace($"library tracks={_boot.Stats.Tracks} loaded={_allTracks.Count} albums={_albumsAll.Count} artists={_artistsAll.Count} recent={_recent.Count}");
             _ready = true;
             HideBoot();
             await GoToAsync("home");
@@ -720,6 +667,17 @@ public sealed partial class MainWindow : Window
             if (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_SCENARIO") == "autoskip")
             {
                 await AutoskipScenarioAsync();
+            }
+            else if (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_SCENARIO") == "lyricsfullscreen")
+            {
+                if (_player is not null && _allTracks.Count > 0 && _player.Current is null)
+                    await _player.PlayFromAsync(_allTracks, 0, "audit");
+                await Task.Delay(300);
+                OpenLyrics();
+                await Task.Delay(500);
+                CloseLyrics();
+                await Task.Delay(500);
+                Trace($"lyrics fullscreen scenario final kind={AppWindow.Presenter.Kind} size={AppWindow.Size.Width}x{AppWindow.Size.Height}");
             }
 
             if (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_SHOT") is { Length: > 0 } shot)
@@ -847,23 +805,32 @@ public sealed partial class MainWindow : Window
             // A–Z 字母轨：开启、跳一个字母、回到默认排序
             try
             {
-                if (_azTracks.Count == 0) await LoadAzDataAsync();
+                if (_azTracks.Count == 0)
+                {
+                    var generation = await LoadAzDataAsync();
+                    if (generation is null || generation != _azGeneration || _viewMode != "songs")
+                        throw new InvalidOperationException("A-Z request became stale");
+                }
                 _azMode = true;
                 ShowSongs();
                 await Task.Delay(700);
                 await ShotAsync("02b-songs-az.png");
                 Trace($"audit az-active={_azActive?.Letter ?? "-"} rail={AzRailHost.Visibility}");
                 var jump = _azLetters.LastOrDefault(l => l.Count > 0 && l.Letter is "Z" or "W" or "S" or "J")
-                           ?? _azLetters.LastOrDefault(l => l.Count > 0);
+                           ?? _azLetters.FirstOrDefault(l => l.Count > 0);
                 if (jump is not null)
                 {
-                    SetAzActive(jump);
-                    ShowAzBubble(jump.Letter);
-                    TrackList.ScrollIntoView(_view[jump.Offset], ScrollIntoViewAlignment.Leading);
-                    await Task.Delay(700);
-                    Trace($"audit az jump {jump.Letter} offset={jump.Offset} " +
-                          $"top={FindScrollViewer(TrackList)?.VerticalOffset:0}");
-                    await ShotAsync("02c-songs-az-jump.png");
+                    if (await LoadAzLetterAsync(jump))
+                    {
+                        RefreshTracks();
+                        ShowAzBubble(jump.Letter);
+                        if (_view.Count > 0)
+                            TrackList.ScrollIntoView(_view[0], ScrollIntoViewAlignment.Leading);
+                        await Task.Delay(700);
+                        Trace($"audit az jump {jump.Letter} count={jump.Count} " +
+                              $"top={FindScrollViewer(TrackList)?.VerticalOffset:0}");
+                        await ShotAsync("02c-songs-az-jump.png");
+                    }
                 }
                 _azMode = false;
                 ShowSongs();
@@ -1498,7 +1465,7 @@ public sealed partial class MainWindow : Window
     private async Task LoadLibraryAsync()
     {
         var api = _api!;
-        var tracksTask = api.GetAsync<TracksResponse>("tracks?limit=5000&order=default");
+        var tracksTask = api.GetAsync<TracksResponse>("tracks?limit=200&order=default");
         var albumsTask = api.GetAsync<AlbumsResponse>("albums?limit=5000");
         var artistsTask = api.GetAsync<ArtistsResponse>("artists?limit=5000");
         var recentTask = api.GetAsync<TracksResponse>("history?limit=12");
@@ -1539,11 +1506,40 @@ public sealed partial class MainWindow : Window
         SyncHero();
     }
 
+    private async Task<List<Track>> LoadAllTracksAsync(string path)
+    {
+        var all = new List<Track>();
+        string? cursor = null;
+        var restarted = false;
+        while (true)
+        {
+            var separator = path.Contains('?') ? "&" : "?";
+            var url = path + separator + "limit=1000";
+            if (!string.IsNullOrEmpty(cursor)) url += "&cursor=" + Uri.EscapeDataString(cursor);
+            try
+            {
+                var page = await _api!.GetAsync<TracksResponse>(url);
+                all.AddRange(page.Items.Select(Unify));
+                cursor = page.NextCursor;
+                if (string.IsNullOrEmpty(cursor)) break;
+            }
+            catch (HttpRequestException ex) when (!restarted && ex.Message.Contains("409")
+                                                   && ex.Message.Contains("cursor_stale"))
+            {
+                all.Clear();
+                cursor = null;
+                restarted = true;
+            }
+        }
+        foreach (var track in all) PrepareTrack(track);
+        return all;
+    }
+
     private Track Unify(Track t)
     {
         if (_trackCache.TryGetValue(t.Id, out var cached))
         {
-            cached.Favorite = t.Favorite;
+            cached.RefreshMetadata(t);
             return cached;
         }
         _trackCache[t.Id] = t;
@@ -1648,6 +1644,16 @@ public sealed partial class MainWindow : Window
 
     private async Task NavigateAsync(string tag)
     {
+        if (_viewMode == "songs" && tag != "songs")
+        {
+            _catalog?.ReleasePages();
+            _azTracks.Clear();
+            _azLetters.Clear();
+            AzRail.ItemsSource = null;
+            _azActive = null;
+            _azMode = false;
+            _azGeneration++;
+        }
         try
         {
             switch (tag)
@@ -1761,9 +1767,10 @@ public sealed partial class MainWindow : Window
     private void ShowSongs()
     {
         _viewMode = "songs";
-        _base = _azMode && _azTracks.Count > 0 ? _azTracks : _allTracks;
+        _base = _azMode ? _azTracks : (_catalog?.Items.ToList() ?? _allTracks);
+        if (!_azMode && _catalog is not null) TrackList.ItemsSource = _catalog.Items;
         _context = "所有歌曲";
-        _subPrefix = _azMode ? "A–Z · " : "";
+        _subPrefix = _azMode ? $"A–Z · {_azActive?.Letter} · " : "";
         _backTarget = "home";
         ShowOnly(TracksView);
         ConfigureHeader("所有歌曲", "", sort: true, actions: true);
@@ -1789,7 +1796,11 @@ public sealed partial class MainWindow : Window
         {
             try
             {
-                if (_azTracks.Count == 0) await LoadAzDataAsync();
+                if (_azTracks.Count == 0)
+                {
+                    var generation = await LoadAzDataAsync();
+                    if (generation is null || generation != _azGeneration || _viewMode != "songs") return;
+                }
                 _azMode = true;
             }
             catch (Exception ex)
@@ -1801,41 +1812,68 @@ public sealed partial class MainWindow : Window
         else
         {
             _azMode = false;
+            _azGeneration++;
+            _azTracks.Clear();
+            _azLetters.Clear();
+            AzRail.ItemsSource = null;
         }
         ShowSongs();
     }
 
-    private async Task LoadAzDataAsync()
+    private async Task<int?> LoadAzDataAsync()
     {
-        var tracksTask = _api!.GetAsync<TracksResponse>("tracks?limit=5000&order=az");
-        var indexTask = _api!.GetAsync<IndexResponse>("index");
-        await Task.WhenAll(tracksTask, indexTask);
-
-        _azTracks = tracksTask.Result.Items.Select(Unify).ToList();
-        foreach (var t in _azTracks) PrepareTrack(t);
-
-        var byLetter = indexTask.Result.Blocks
+        // A–Z 只常驻 27 个计数块；曲目按字母块懒加载，不再把整库对象留在内存。
+        var generation = ++_azGeneration;
+        var index = await _api!.GetAsync<IndexResponse>("index");
+        if (generation != _azGeneration || _viewMode != "songs") return null;
+        var byLetter = index.Blocks
             .GroupBy(b => b.Letter)
             .ToDictionary(g => g.Key, g => g.First());
         var letters = new List<AzLetter>(27);
         foreach (var l in "ABCDEFGHIJKLMNOPQRSTUVWXYZ#")
         {
             letters.Add(byLetter.TryGetValue(l.ToString(), out var b)
-                ? new AzLetter { Letter = l.ToString(), Offset = b.Offset, Count = b.Count }
+                ? new AzLetter { Letter = l.ToString(), Offset = 0, Count = b.Count }
                 : new AzLetter { Letter = l.ToString(), Offset = 0, Count = 0 });
         }
         _azLetters = letters;
         _azActive = null;
         AzRail.ItemsSource = _azLetters;
+        var first = letters.FirstOrDefault(l => l.Count > 0);
+        if (first is not null && !await LoadAzLetterAsync(first, generation)) return null;
+        return generation;
     }
 
-    private void AzLetter_Click(object sender, RoutedEventArgs e)
+    private async Task<bool> LoadAzLetterAsync(AzLetter letter, int? generation = null)
+    {
+        var request = generation ?? ++_azGeneration;
+        var tracks = await LoadAllTracksAsync(
+            $"tracks?order=az&letter={Uri.EscapeDataString(letter.Letter)}");
+        if (request != _azGeneration || _viewMode != "songs") return false;
+        _azTracks = tracks;
+        _subPrefix = $"A–Z · {letter.Letter} · ";
+        SetAzActive(letter);
+        if (_azMode)
+        {
+            RefreshTracks();
+            if (_view.Count > 0)
+                TrackList.ScrollIntoView(_view[0], ScrollIntoViewAlignment.Leading);
+        }
+        return true;
+    }
+
+    private async void AzLetter_Click(object sender, RoutedEventArgs e)
     {
         if (!_azMode || (sender as FrameworkElement)?.DataContext is not AzLetter letter) return;
-        if (letter.Count <= 0 || letter.Offset < 0 || letter.Offset >= _view.Count) return;
-        SetAzActive(letter);
-        ShowAzBubble(letter.Letter);
-        TrackList.ScrollIntoView(_view[letter.Offset], ScrollIntoViewAlignment.Leading);
+        if (letter.Count <= 0 || ReferenceEquals(_azActive, letter)) return;
+        try
+        {
+            if (await LoadAzLetterAsync(letter)) ShowAzBubble(letter.Letter);
+        }
+        catch (Exception ex)
+        {
+            ShowToast("字母块加载失败：" + ex.Message);
+        }
     }
 
     private void SetAzActive(AzLetter letter)
@@ -1896,25 +1934,14 @@ public sealed partial class MainWindow : Window
 
     private void SyncAzActiveFromOffset()
     {
-        if (!_azMode || _view.Count == 0 || _azLetters.Count == 0 || _azScroll is null) return;
-        // 行高固定 56 + 上下各 1px 边距；ListView 虚拟化时也只有这一种行高
-        var index = (int)Math.Round(_azScroll.VerticalOffset / 58.0);
-        index = Math.Clamp(index, 0, _view.Count - 1);
-        AzLetter? found = null;
-        foreach (var letter in _azLetters)
-        {
-            if (letter.Count > 0 && letter.Offset <= index) found = letter;
-        }
-        if (found is not null) SetAzActive(found);
+        // 当前列表只含一个字母块，滚动位置不能再推断“当前字母”；活动项由点击/加载决定。
     }
 
     private async Task ShowFavoritesAsync()
     {
-        var r = await _api!.GetAsync<TracksResponse>("favorites?limit=5000");
         _favorites.Clear();
-        _favorites.AddRange(r.Items.Select(Unify));
-        foreach (var t in _favorites) PrepareTrack(t);
-        _favCount = r.Total > 0 ? r.Total : _favorites.Count;
+        _favorites.AddRange(await LoadAllTracksAsync("favorites"));
+        _favCount = _favorites.Count;
         NavFavCount.Text = _favCount.ToString("N0");
 
         _viewMode = "favorites";
@@ -1946,12 +1973,14 @@ public sealed partial class MainWindow : Window
 
     private async Task StartRadioAsync()
     {
-        if (_allTracks.Count == 0)
+        var r = await _api!.GetAsync<TracksResponse>("tracks?order=random&limit=80");
+        if (r.Items.Count == 0)
         {
             ShowToast("曲库是空的，先添加音乐文件夹");
             return;
         }
-        var picks = _allTracks.OrderBy(_ => Random.Shared.Next()).Take(80).ToList();
+        var picks = r.Items.Select(Unify).ToList();
+        foreach (var track in picks) PrepareTrack(track);
         _viewMode = "radio";
         _base = picks;
         _context = "随意电台";
@@ -2057,12 +2086,10 @@ public sealed partial class MainWindow : Window
     private async Task ShowCategoryTracksAsync(CategoryInfo category)
     {
         var url = category.Kind == "folder"
-            ? "tracks?limit=5000&order=default&folder=" + Uri.EscapeDataString(category.Key)
-            : "tracks?limit=5000&order=album&genre=" + Uri.EscapeDataString(category.Key);
-        var r = await _api!.GetAsync<TracksResponse>(url);
+            ? "tracks?order=default&folder=" + Uri.EscapeDataString(category.Key)
+            : "tracks?order=album&genre=" + Uri.EscapeDataString(category.Key);
         _viewMode = category.Kind == "folder" ? "folder" : "genre";
-        _base = r.Items.Select(Unify).ToList();
-        foreach (var t in _base) PrepareTrack(t);
+        _base = await LoadAllTracksAsync(url);
         _context = category.Title;
         _subPrefix = "";
         _backTarget = category.Kind == "folder" ? "folders" : "genres";
@@ -2089,13 +2116,11 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowAlbumAsync(AlbumInfo album)
     {
-        var url = "tracks?limit=5000&order=album" +
+        var url = "tracks?order=album" +
                   "&album=" + Uri.EscapeDataString(album.Album) +
                   "&group_artist=" + Uri.EscapeDataString(album.ArtistText);
-        var r = await _api!.GetAsync<TracksResponse>(url);
         _viewMode = "album";
-        _base = r.Items.Select(Unify).ToList();
-        foreach (var t in _base) PrepareTrack(t);
+        _base = await LoadAllTracksAsync(url);
         _context = album.Album;
         _subPrefix = album.Year is > 0 ? $"{album.ArtistText} · {album.Year} · " : $"{album.ArtistText} · ";
         _backTarget = "albums";
@@ -2111,11 +2136,9 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowArtistAsync(ArtistInfo artist)
     {
-        var url = "tracks?limit=5000&order=album&group_artist=" + Uri.EscapeDataString(artist.Name);
-        var r = await _api!.GetAsync<TracksResponse>(url);
+        var url = "tracks?order=album&group_artist=" + Uri.EscapeDataString(artist.Name);
         _viewMode = "artist";
-        _base = r.Items.Select(Unify).ToList();
-        foreach (var t in _base) PrepareTrack(t);
+        _base = await LoadAllTracksAsync(url);
         _context = artist.Name;
         _subPrefix = $"{artist.Albums:N0} 张专辑 · ";
         _backTarget = "artists";
@@ -2130,11 +2153,9 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowPlaylistAsync(PlaylistInfo playlist)
     {
-        var r = await _api!.GetAsync<TracksResponse>($"playlist/{playlist.Id}?limit=5000");
         _viewMode = "playlist";
         _playlistId = playlist.Id;
-        _base = r.Items.Select(Unify).ToList();
-        foreach (var t in _base) PrepareTrack(t);
+        _base = await LoadAllTracksAsync($"playlist/{playlist.Id}");
         _context = playlist.Name;
         _subPrefix = "";
         _backTarget = string.IsNullOrEmpty(_activeNav) ? "home" : _activeNav;
@@ -2221,6 +2242,11 @@ public sealed partial class MainWindow : Window
 
     private void RefreshTracks()
     {
+        if (_viewMode == "songs" && !_azMode && _catalog is not null)
+        {
+            _ = RefreshSongCatalogAsync();
+            return;
+        }
         var term = SearchBox.Text.Trim();
         IEnumerable<Track> seq = _base;
         if (term.Length > 0)
@@ -2243,6 +2269,69 @@ public sealed partial class MainWindow : Window
             ? $"{_subPrefix}{list.Count:N0} / {_base.Count:N0} 首"
             : $"{_subPrefix}{list.Count:N0} 首";
         UpdateAzRail();
+    }
+
+    private async Task RefreshSongCatalogAsync()
+    {
+        if (_catalog is null) return;
+        try
+        {
+            await _catalog.LoadFirstPageAsync(SearchBox.Text.Trim(), _sortMode, _sortDesc);
+            if (_viewMode != "songs" || _azMode) return;
+            _base = _catalog.Items.ToList();
+            _view = _base;
+            foreach (var track in _view) PrepareTrack(track);
+            TrackList.ItemsSource = _catalog.Items;
+            TrackEmpty.Visibility = _view.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            TrackEmptyText.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
+                ? "这里还没有歌曲" : $"没有找到“{SearchBox.Text.Trim()}”";
+            ViewSub.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
+                ? $"{_subPrefix}{_catalog.Total:N0} 首"
+                : $"{_subPrefix}{_view.Count:N0} / {_catalog.Total:N0} 首";
+            UpdateAzRail();
+        }
+        catch (Exception ex)
+        {
+            ShowToast("曲库加载失败：" + ex.Message);
+        }
+    }
+
+    private async Task LoadMoreSongsAsync()
+    {
+        if (_catalog is null || _catalog.IsLoading || string.IsNullOrEmpty(_catalog.NextCursor)) return;
+        var before = _catalog.Items.Count;
+        try
+        {
+            await _catalog.LoadNextPageAsync();
+            if (_viewMode != "songs" || _azMode || _catalog.Items.Count == before) return;
+            var added = _catalog.Items.Skip(before).ToList();
+            foreach (var track in added) PrepareTrack(track);
+            // 后续页只追加引用，不反复复制已加载的整份列表。
+            _view.AddRange(added);
+            _base = _view;
+            ViewSub.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
+                ? $"{_subPrefix}{_catalog.Total:N0} 首"
+                : $"{_subPrefix}{_view.Count:N0} / {_catalog.Total:N0} 首";
+        }
+        catch (Exception ex)
+        {
+            ShowToast("继续加载失败：" + ex.Message);
+        }
+    }
+
+    private async Task EnsureSongCatalogCompleteAsync()
+    {
+        if (_catalog is null) return;
+        await RefreshSongCatalogAsync();
+        while (!string.IsNullOrEmpty(_catalog.NextCursor))
+            await LoadMoreSongsAsync();
+    }
+
+    private void TrackScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+    {
+        if (_viewMode != "songs" || _azMode || e.IsIntermediate || sender is not ScrollViewer scroll) return;
+        if (scroll.VerticalOffset + scroll.ViewportHeight >= scroll.ExtentHeight - 240)
+            _ = LoadMoreSongsAsync();
     }
 
     private IEnumerable<Track> SortTracks(IEnumerable<Track> seq) => _sortMode switch
@@ -2776,10 +2865,15 @@ public sealed partial class MainWindow : Window
     {
         if (sender is not FrameworkElement { DataContext: PlaylistInfo pl }) return;
         e.Handled = true;
+        OpenPlaylistMenu(pl, (FrameworkElement)sender, e.GetPosition((UIElement)sender));
+    }
+
+    private void OpenPlaylistMenu(PlaylistInfo playlist, FrameworkElement anchor, Point position)
+    {
         EnsurePlaylistMenu();
-        _menuPlaylist = pl;
-        _pmiPin!.Text = pl.Pinned != 0 ? "取消置顶" : "置顶";
-        _playlistMenu!.ShowAt((FrameworkElement)sender, new FlyoutShowOptions { Position = e.GetPosition((UIElement)sender) });
+        _menuPlaylist = playlist;
+        _pmiPin!.Text = playlist.Pinned != 0 ? "取消置顶" : "置顶";
+        _playlistMenu!.ShowAt(anchor, new FlyoutShowOptions { Position = position });
     }
 
     private async void PlaylistMenu_Click(object sender, RoutedEventArgs e)
@@ -2828,13 +2922,12 @@ public sealed partial class MainWindow : Window
 
     private async Task PlayPlaylistAsync(PlaylistInfo pl)
     {
-        var r = await _api!.GetAsync<TracksResponse>($"playlist/{pl.Id}?limit=5000");
-        if (r.Items.Count == 0)
+        var list = await LoadAllTracksAsync($"playlist/{pl.Id}");
+        if (list.Count == 0)
         {
             ShowToast("这个歌单还是空的");
             return;
         }
-        var list = r.Items.Select(Unify).ToList();
         foreach (var t in list) PrepareTrack(t);
         await _player!.PlayFromAsync(list, 0, pl.Name);
     }
@@ -2875,16 +2968,16 @@ public sealed partial class MainWindow : Window
 
     private async Task DeletePlaylistAsync(PlaylistInfo pl)
     {
-        var tracks = await _api!.GetAsync<TracksResponse>($"playlist/{pl.Id}?limit=5000");
+        var tracks = await LoadAllTracksAsync($"playlist/{pl.Id}");
         var snap = new
         {
             id = pl.Id,
             name = pl.Name,
             sort_order = pl.SortOrder,
             pinned = pl.Pinned,
-            track_ids = tracks.Items.Select(t => t.Id).ToArray(),
+            track_ids = tracks.Select(t => t.Id).ToArray(),
         };
-        await _api.PostAsync("playlists/delete", new { id = pl.Id });
+        await _api!.PostAsync("playlists/delete", new { id = pl.Id });
         await RefreshPlaylistsAsync();
         var wasViewing = _viewMode == "playlist" && _playlistId == pl.Id;
         if (wasViewing) await GoToAsync(_backTarget);
@@ -2998,6 +3091,14 @@ public sealed partial class MainWindow : Window
     {
         if (!_ready || _player is null || e.Handled) return;
         var focused = FocusManager.GetFocusedElement(Content.XamlRoot);
+        var shift = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(
+            Windows.System.VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        if (PlayerPresentation.IsContextMenuKey(e.Key.ToString(), shift))
+        {
+            OpenContextMenuForFocused(focused);
+            e.Handled = true;
+            return;
+        }
         bool editing = false, controlFocused = false;
         for (var node = focused as DependencyObject; node is not null; node = VisualTreeHelper.GetParent(node))
         {
@@ -3074,9 +3175,6 @@ public sealed partial class MainWindow : Window
                 // OEM 键位：0xBF 同时是 "/" 和 "?"，靠 Shift 区分。
                 if ((int)e.Key == 0xBF)
                 {
-                    var shift = Microsoft.UI.Input.InputKeyboardSource
-                        .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift)
-                        .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
                     e.Handled = true;
                     if (shift) _ = ShowShortcutsAsync();
                     else
@@ -3107,6 +3205,32 @@ public sealed partial class MainWindow : Window
             "shuffle" => "播放模式：随机播放",
             _ => "播放模式：顺序播放",
         });
+    }
+
+    private static bool IsDescendantOf(DependencyObject node, DependencyObject ancestor)
+    {
+        for (var current = node; current is not null; current = VisualTreeHelper.GetParent(current))
+            if (ReferenceEquals(current, ancestor)) return true;
+        return false;
+    }
+
+    private void OpenContextMenuForFocused(object? focused)
+    {
+        for (var node = focused as DependencyObject; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is not FrameworkElement element) continue;
+            var position = new Point(element.ActualWidth / 2, element.ActualHeight / 2);
+            if (element.DataContext is Track track)
+            {
+                OpenTrackMenu(track, element, position, fromQueue: IsDescendantOf(element, QueueList));
+                return;
+            }
+            if (element.DataContext is PlaylistInfo playlist)
+            {
+                OpenPlaylistMenu(playlist, element, position);
+                return;
+            }
+        }
     }
 
     private async Task ShowShortcutsAsync()
@@ -3212,12 +3336,16 @@ public sealed partial class MainWindow : Window
     private async void PlayAll_Click(object sender, RoutedEventArgs e)
     {
         if (_player is null || _view.Count == 0) return;
+        if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
+        if (_view.Count == 0) return;
         await _player.PlayFromAsync(_view, 0, _context);
     }
 
     private async void Shuffle_Click(object sender, RoutedEventArgs e)
     {
         if (_player is null || _view.Count == 0) return;
+        if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
+        if (_view.Count == 0) return;
         await _player.SetPlayModeAsync("shuffle");
         var shuffled = _view.OrderBy(_ => Random.Shared.Next()).ToList();
         await _player.PlayFromAsync(shuffled, 0, _context);
@@ -3412,6 +3540,15 @@ public sealed partial class MainWindow : Window
     {
         if (_lyricOpen) return;
         _lyricOpen = true;
+        if (AppWindow.Presenter.Kind != AppWindowPresenterKind.FullScreen)
+        {
+            if (AppWindow.Presenter is OverlappedPresenter presenter)
+                _lyricsWasMaximized = presenter.State == OverlappedPresenterState.Maximized;
+            _lyricsRestoreBounds = new RectInt32(AppWindow.Position.X, AppWindow.Position.Y,
+                AppWindow.Size.Width, AppWindow.Size.Height);
+            AppWindow.SetPresenter(FullScreenPresenter.Create());
+            Trace($"lyrics fullscreen enter kind={AppWindow.Presenter.Kind} size={AppWindow.Size.Width}x{AppWindow.Size.Height}");
+        }
         LyricsButton.Foreground = _accentBrush;
         LyricsButton.Background = _accentSoftBrush;
         ToolTipService.SetToolTip(LyricsButton, "关闭歌词");
@@ -3441,6 +3578,16 @@ public sealed partial class MainWindow : Window
     {
         if (!_lyricOpen) return;
         _lyricOpen = false;
+        if (AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen)
+        {
+            AppWindow.SetPresenter(OverlappedPresenter.Create());
+            AppWindow.MoveAndResize(_lyricsRestoreBounds);
+            _normalBounds = _lyricsRestoreBounds;
+            if (_lyricsWasMaximized && AppWindow.Presenter is OverlappedPresenter presenter)
+                presenter.Maximize();
+            Trace($"lyrics fullscreen exit kind={AppWindow.Presenter.Kind} size={AppWindow.Size.Width}x{AppWindow.Size.Height}");
+        }
+        _lyricsWasMaximized = false;
         LyricsView.Visibility = Visibility.Collapsed;
         LyricsButton.Foreground = (Brush)Application.Current.Resources["TextSecondaryBrush"];
         LyricsButton.Background = _transparentBrush;
@@ -3883,6 +4030,10 @@ public sealed partial class MainWindow : Window
             SetCloseToTray.IsOn = _set.CloseToTray;
             SetResume.IsOn = _set.ResumeOnStart;
             SelectByTag(SetPlayMode, string.IsNullOrWhiteSpace(_set.PlayMode) ? "list_loop" : _set.PlayMode);
+            SetGapless.IsOn = _set.Gapless;
+            SelectByTag(SetCrossfade, _set.CrossfadeSec.ToString("0.###"));
+            if (SetCrossfade.SelectedIndex < 0) SelectByTag(SetCrossfade, "0");
+            SetCrossfadeRow.Opacity = _set.Gapless ? 1 : 0.4;
             var rate = Math.Clamp(_set.Rate <= 0 ? 1 : _set.Rate, 0.5, 2);
             SetRate.Value = rate;
             SetRateText.Text = rate.ToString("0.00") + "×";
@@ -3897,7 +4048,10 @@ public sealed partial class MainWindow : Window
                     Tag = d.Index.ToString(),
                 });
             }
-            var devTag = _set.AudioDevice?.ToString() ?? "";
+            var selectedDevice = _devices.FirstOrDefault(d =>
+                !string.IsNullOrEmpty(_set.AudioDeviceId) && d.WasapiId == _set.AudioDeviceId)
+                ?? _devices.FirstOrDefault(d => d.Index == _set.AudioDevice);
+            var devTag = selectedDevice?.Index.ToString() ?? "";
             SelectByTag(SetDevice, devTag);
             if (SetDevice.SelectedIndex < 0) SetDevice.SelectedIndex = 0;
 
@@ -3907,6 +4061,12 @@ public sealed partial class MainWindow : Window
             SelectByTag(SetTargetRate, (_set.AudioTargetRate).ToString());
             if (SetTargetRate.SelectedIndex < 0) SetTargetRate.SelectedIndex = 0;
             SetDither.IsOn = _set.AudioDither;
+            SelectByTag(SetReplayGain, string.IsNullOrWhiteSpace(_set.ReplayGainMode) ? "off" : _set.ReplayGainMode);
+            if (SetReplayGain.SelectedIndex < 0) SelectByTag(SetReplayGain, "off");
+            SetReplayGainPreamp.Value = Math.Clamp(_set.ReplayGainPreamp, -12, 12);
+            SetReplayGainPreampText.Text = $"{_set.ReplayGainPreamp:0.0} dB";
+            SetReplayGainPreampRow.Opacity = _set.ReplayGainMode == "off" ? 0.4 : 1;
+            SetStrictBitPerfect.IsOn = _set.AudioStrictBitPerfect;
             SetLoudness.IsOn = _set.AudioLoudness;
             SetBalance.Value = Math.Clamp(_set.AudioBalance, -1, 1);
             SetBalanceText.Text = BalanceText(_set.AudioBalance);
@@ -4135,6 +4295,9 @@ public sealed partial class MainWindow : Window
     // ---- 扫描状态 / 排除目录 ----
     private void StartScanPoll()
     {
+        // 先置 busy，再发首个状态请求：极快扫描可能在第一次 900ms 轮询前就完成，
+        // 若等到 PollScanAsync 看到 running 才置位，就会跳过这次曲库刷新。
+        _scanBusy = true;
         ScanStatusText.Text = "扫描中…";
         if (!_scanPoll.IsEnabled) _scanPoll.Start();
     }
@@ -4208,6 +4371,7 @@ public sealed partial class MainWindow : Window
         _azLetters.Clear();
         AzRail.ItemsSource = null;
         _azMode = false;
+        _azGeneration++;
         try
         {
             _boot = await _api!.GetAsync<BootstrapResponse>("bootstrap");
@@ -4389,6 +4553,25 @@ public sealed partial class MainWindow : Window
         _ = _player.SetPlayModeAsync(tag);
     }
 
+    private void SetGapless_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        _set.Gapless = SetGapless.IsOn;
+        SetCrossfadeRow.Opacity = _set.Gapless ? 1 : 0.4;
+        _player?.ApplySettings(_set);
+        QueueSave("gapless", _set.Gapless);
+    }
+
+    private void SetCrossfade_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        var tag = ComboTag(SetCrossfade);
+        if (!double.TryParse(tag, out var seconds)) return;
+        _set.CrossfadeSec = Math.Clamp(seconds, 0, 20);
+        _player?.ApplySettings(_set);
+        QueueSave("crossfade_sec", _set.CrossfadeSec);
+    }
+
     private void SetRate_Changed(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_settingsPopulating) return;
@@ -4404,8 +4587,11 @@ public sealed partial class MainWindow : Window
         if (_settingsPopulating) return;
         var tag = ComboTag(SetDevice);
         int? dev = tag.Length == 0 ? null : int.Parse(tag);
+        var endpointId = _devices.FirstOrDefault(d => d.Index == dev)?.WasapiId;
         _set.AudioDevice = dev;
+        _set.AudioDeviceId = endpointId;
         QueueSave("audio_device", dev, restart: true);
+        QueueSave("audio_device_id", endpointId, restart: true);
     }
 
     private void SetExclusive_Toggled(object sender, RoutedEventArgs e)
@@ -4431,6 +4617,28 @@ public sealed partial class MainWindow : Window
     {
         if (_settingsPopulating) return;
         QueueSave("audio_dither", SetDither.IsOn, configure: true);
+    }
+
+    private void SetReplayGain_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        var mode = ComboTag(SetReplayGain);
+        if (string.IsNullOrEmpty(mode)) return;
+        SetReplayGainPreampRow.Opacity = mode == "off" ? 0.4 : 1;
+        QueueSave("replaygain_mode", mode);
+    }
+
+    private void SetReplayGainPreamp_Changed(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        SetReplayGainPreampText.Text = $"{e.NewValue:0.0} dB";
+        QueueSave("replaygain_preamp", e.NewValue);
+    }
+
+    private void SetStrictBitPerfect_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_settingsPopulating) return;
+        QueueSave("audio_strict_bit_perfect", SetStrictBitPerfect.IsOn);
     }
 
     private void SetLoudness_Toggled(object sender, RoutedEventArgs e)

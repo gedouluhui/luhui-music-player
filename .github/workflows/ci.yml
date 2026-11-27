@@ -6,31 +6,42 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   python-tests:
     name: Python regression tests
     runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements*.lock
+      - name: Install locked test dependencies
+        run: python -m pip install --require-hashes -r requirements-test.lock
+      - name: Run offline gates
+        run: python tools/run_ci.py --kinds static,unit,audio,lyrics,sbom,docs,update,performance,a11y
+
+  winui-build:
+    name: WinUI contracts and private-desktop smoke
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c
         with:
           python-version: "3.12"
           cache: pip
-      # PyAudioWPatch 是 guarded import，CI 没有声卡也不真播；imageio-ffmpeg 则必须装：
-      # A4 解码失败测试要用它自带的 ffmpeg 二进制跑子进程，只解码到内存，不开设备。
-      # PyQt5 用于 A3/A4 前端逻辑测试：用 QJSEngine 跑 web/app.js 里的纯函数，不建窗口。
-      - name: Install test dependencies
-        run: python -m pip install --upgrade pip pytest numpy scipy mutagen Pillow imageio-ffmpeg PyQt5
-      - name: Run offline regression suites
-        run: python -m pytest tests -q
-
-  winui-build:
-    name: WinUI shell build
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+          cache-dependency-path: requirements*.lock
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
-          dotnet-version: "8.0.x"
-      - name: Build LuHuiMusic.exe (Release)
-        run: dotnet build native/SaltPlayer.Native/SaltPlayer.Native.csproj -c Release -v minimal
+          dotnet-version: "10.0.x"
+      - name: Install locked test dependencies
+        run: python -m pip install --require-hashes -r requirements-test.lock
+      - name: Build and run native gates
+        run: python tools/run_ci.py --kinds contracts,ui --dotnet dotnet

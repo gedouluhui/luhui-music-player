@@ -142,7 +142,7 @@
                 <Setter Property="Foreground" Value="{StaticResource NavFgBrush}" />
                 <Setter Property="FontSize" Value="13.5" />
                 <!-- 选中胶囊本身就是焦点提示；系统白色焦点框会把它切成一个生硬的矩形。 -->
-                <Setter Property="UseSystemFocusVisuals" Value="False" />
+                <Setter Property="UseSystemFocusVisuals" Value="True" />
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="RadioButton">
@@ -463,7 +463,7 @@
                 <Setter Property="Margin" Value="0" />
                 <Setter Property="MinWidth" Value="0" />
                 <Setter Property="MinHeight" Value="0" />
-                <Setter Property="UseSystemFocusVisuals" Value="False" />
+                <Setter Property="UseSystemFocusVisuals" Value="True" />
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="GridViewItem">
@@ -515,7 +515,7 @@
                 <Setter Property="Padding" Value="0" />
                 <Setter Property="Margin" Value="0" />
                 <Setter Property="MinHeight" Value="0" />
-                <Setter Property="UseSystemFocusVisuals" Value="False" />
+                <Setter Property="UseSystemFocusVisuals" Value="True" />
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="ListViewItem">
@@ -568,7 +568,7 @@
                 <Setter Property="Padding" Value="0" />
                 <Setter Property="Margin" Value="0" />
                 <Setter Property="MinHeight" Value="0" />
-                <Setter Property="UseSystemFocusVisuals" Value="False" />
+                <Setter Property="UseSystemFocusVisuals" Value="True" />
                 <Setter Property="Template">
                     <Setter.Value>
                         <ControlTemplate TargetType="ListViewItem">

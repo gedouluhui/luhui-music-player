@@ -10,7 +10,7 @@ public partial class App : Application
     private static Mutex? _instanceMutex;
     private static EventWaitHandle? _activateEvent;
     private static MainWindow? _mainWindow;
-    private const string InstanceRoot = @"Local\SaltPlayer.Native.";
+    private const string InstanceRoot = @"Global\LuHuiMusic.SingleInstance.";
 
     public App()
     {
@@ -18,10 +18,17 @@ public partial class App : Application
         // 启动期崩溃（0xc000027b）没有托管栈可看；审计时把未处理异常落到 trace 里定位。
         UnhandledException += (_, e) =>
         {
-            var path = Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_TRACE");
-            if (string.IsNullOrEmpty(path)) return;
             try
             {
+                var root = Environment.GetEnvironmentVariable("SALTPLAYER_DATA");
+                if (string.IsNullOrWhiteSpace(root))
+                    root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "SaltPlayerPro");
+                var logDir = Path.Combine(root, "logs");
+                Directory.CreateDirectory(logDir);
+                var path = Path.Combine(logDir, "native.log");
+                if (File.Exists(path) && new FileInfo(path).Length > 1_000_000)
+                    File.Move(path, path + ".1", overwrite: true);
                 var ex = e.Exception;
                 File.AppendAllText(path,
                     $"{DateTime.Now:HH:mm:ss.fff} unhandled {ex?.GetType().Name}: {ex?.Message}\n{ex?.StackTrace}\n");

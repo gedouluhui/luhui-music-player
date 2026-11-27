@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
 from .config import db_path, normalize_path
@@ -100,6 +101,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 # 不同物的入口让人分不清点的是哪个。常量留着只为清理老库，不再用来造新行。
 LEGACY_FAV_PLAYLIST_NAME = "我喜欢的音乐"
 
+SCHEMA_VERSION = 1
 _LOCK = threading.RLock()
 _CONN: Optional[sqlite3.Connection] = None
 # 分页每翻一页都要 total，而 total 是 COUNT(*) 全表扫（实测 20k 首 30~50 ms）。
@@ -107,6 +109,8 @@ _CONN: Optional[sqlite3.Connection] = None
 # 都会把 _WRITE_GEN 抬起来，缓存随即失效，不会把旧数字端给前端。
 _COUNT_CACHE: Dict[Any, Any] = {}
 _WRITE_GEN = 0
+_CATALOG_GEN = 0
+_CATALOG_SQL = re.compile(r"\b(?:tracks|playlists|playlist_items|favorites)\b", re.IGNORECASE)
 
 
 def conn() -> sqlite3.Connection:
@@ -119,6 +123,9 @@ def conn() -> sqlite3.Connection:
             _CONN.execute("PRAGMA synchronous=NORMAL")
             _CONN.execute("PRAGMA foreign_keys=ON")
             _CONN.executescript(SCHEMA)
+            version = int(_CONN.execute("PRAGMA user_version").fetchone()[0])
+            if version < SCHEMA_VERSION:
+                _CONN.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             _CONN.commit()
             _seed()
         return _CONN
@@ -148,21 +155,48 @@ _MIGRATIONS = {
         # 「源本来就是 16 位」混成一锅，界面就只能在「全都说不是 bit-perfect」和
         # 「全都说是」之间选一个，两个都是假话。老库靠起播时的 lazy probe 补。
         "bit_depth": "INTEGER NOT NULL DEFAULT 0",
+        "replaygain_track_gain": "REAL",
+        "replaygain_track_peak": "REAL",
+        "replaygain_album_gain": "REAL",
+        "replaygain_album_peak": "REAL",
     },
     "playlists": {"pinned": "INTEGER NOT NULL DEFAULT 0", "description": "TEXT"},
 }
 
 
 def ensure_columns(c: sqlite3.Connection) -> None:
+    errors = []
     for table, cols in _MIGRATIONS.items():
         have = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
         for col, decl in cols.items():
             if col not in have:
                 try:
                     c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-                except sqlite3.OperationalError:
-                    pass
+                except sqlite3.OperationalError as exc:
+                    errors.append(f"{table}.{col}: {exc}")
+    if errors:
+        c.rollback()
+        raise sqlite3.OperationalError("数据库迁移失败: " + "; ".join(errors))
     c.commit()
+
+
+@contextmanager
+def read_snapshot():
+    """Hold one SQLite read snapshot while a paged response is assembled.
+
+    The process lock also keeps the shared connection stable; BEGIN preserves the
+    same view even if another process writes to the WAL between rows and COUNT.
+    """
+    with _LOCK:
+        c = conn()
+        nested = c.in_transaction
+        if not nested:
+            c.execute("BEGIN")
+        try:
+            yield
+        finally:
+            if not nested:
+                c.rollback()
 
 
 def query(sql: str, args: Iterable[Any] = ()) -> List[sqlite3.Row]:
@@ -177,33 +211,39 @@ def query_one(sql: str, args: Iterable[Any] = ()) -> Optional[sqlite3.Row]:
 
 def write(sql: str, args: Iterable[Any] = ()) -> int:
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         cur = c.execute(sql, tuple(args))
         c.commit()
         _WRITE_GEN += 1
+        if _CATALOG_SQL.search(sql):
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
         return cur.lastrowid
 
 
 def many(sql: str, seq: Iterable[Iterable[Any]]) -> int:
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         cur = c.executemany(sql, [tuple(s) for s in seq])
         c.commit()
         _WRITE_GEN += 1
+        if _CATALOG_SQL.search(sql):
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
         return cur.rowcount
 
 
 def script(sql: str) -> None:
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         c.executescript(sql)
         c.commit()
         _WRITE_GEN += 1
+        if _CATALOG_SQL.search(sql):
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
 
 
@@ -218,7 +258,7 @@ def batch(stmts: List[tuple]) -> int:
     if not stmts:
         return 0
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         try:
             for sql, args in stmts:
@@ -228,6 +268,8 @@ def batch(stmts: List[tuple]) -> int:
             c.rollback()
             raise
         _WRITE_GEN += 1
+        if any(_CATALOG_SQL.search(sql) for sql, _args in stmts):
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
     return len(stmts)
 
@@ -334,7 +376,8 @@ def library_for(path: str) -> Optional[int]:
 TRACK_COLUMNS = (
     "id, path, title, artist, album, album_artist, genre, year, track_no, disc_no, duration,"
     " bitrate, sample_rate, bit_depth, channels, fmt, size, mtime, folder, filename, lyric_path,"
-    " embedded_lyrics, playable, has_cover, cover_path, library_id, added_at, missing"
+    " embedded_lyrics, playable, has_cover, cover_path, library_id, added_at, missing,"
+    " replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak"
 )
 
 
@@ -449,7 +492,7 @@ def mark_missing_not_in(paths: Iterable[str], library_id: Optional[int] = None) 
 def purge_missing() -> int:
     """在同一写事务内冻结失效 ID、清引用并删曲目；返回 DELETE 的实际行数。"""
     with _LOCK:
-        global _WRITE_GEN
+        global _WRITE_GEN, _CATALOG_GEN
         c = conn()
         removed = 0
         try:
@@ -460,16 +503,27 @@ def purge_missing() -> int:
             for i in range(0, len(ids), _SQL_CHUNK):
                 chunk = ids[i:i + _SQL_CHUNK]
                 ph = ",".join("?" * len(chunk))
+                rows = c.execute(
+                    f"SELECT id, path FROM tracks WHERE id IN ({ph})", chunk).fetchall()
+                # 文件在“冻结 ID → 真正删除”之间回来时，保留整行和全部引用。
+                # 多数失效曲目路径确实不存在，因此正常清理仍按整块执行。
+                deletable = [int(r["id"]) for r in rows
+                             if not os.path.isfile(str(r["path"] or ""))]
+                if not deletable:
+                    continue
+                ph = ",".join("?" * len(deletable))
                 # 不调用 batch/write：它们会提前提交，拆开引用和曲目的删除。
                 for table in ("playlist_items", "favorites", "plays"):
-                    c.execute(f"DELETE FROM {table} WHERE track_id IN ({ph})", chunk)
+                    c.execute(f"DELETE FROM {table} WHERE track_id IN ({ph})", deletable)
                 removed += c.execute(
-                    f"DELETE FROM tracks WHERE id IN ({ph})", chunk).rowcount
+                    f"DELETE FROM tracks WHERE id IN ({ph})", deletable).rowcount
             c.commit()
         except Exception:
             c.rollback()
             raise
         _WRITE_GEN += 1
+        if removed:
+            _CATALOG_GEN += 1
         _COUNT_CACHE.clear()
         return removed
 
@@ -525,7 +579,7 @@ def filter_tracks(
 
 
 def tracks_by_ids(ids: List[int], cols: str = TRACK_COLUMNS) -> List[Dict[str, Any]]:
-    """按给定顺序取多条：一条取行 + 一条收藏 + 一条播放统计，共 3 条 SQL。
+    """按给定顺序批量取多条，并按 500 个 id 分片以兼容 SQLite 变量上限。
 
     以前这里是对每个 id 调 get_track()，而 get_track 里的 _decorate 每条又要发两条，
     于是 500 首收藏 = 1501 条 SQL（实测，见 tools/scale_before.log）。收藏/历史/队列
@@ -534,14 +588,20 @@ def tracks_by_ids(ids: List[int], cols: str = TRACK_COLUMNS) -> List[Dict[str, A
     ids = [int(i) for i in ids]
     if not ids:
         return []
-    ph = ",".join("?" * len(ids))
-    by = {int(r["id"]): dict(r) for r in
-          query(f"SELECT {cols} FROM tracks WHERE id IN ({ph})", ids)}
-    fav = {int(r["track_id"]) for r in
-           query(f"SELECT track_id FROM favorites WHERE track_id IN ({ph})", ids)}
-    plays: Dict[int, Any] = {int(r["track_id"]): r for r in query(
-        f"SELECT track_id, COUNT(*) AS n, MAX(played_at) AS last FROM plays "
-        f"WHERE track_id IN ({ph}) GROUP BY track_id", ids)}
+    by: Dict[int, Any] = {}
+    fav = set()
+    plays: Dict[int, Any] = {}
+    # SQLite 老构建的变量上限是 999；长队列不能靠一条巨型 IN 查询恢复。
+    for start in range(0, len(ids), _SQL_CHUNK):
+        chunk = ids[start:start + _SQL_CHUNK]
+        ph = ",".join("?" * len(chunk))
+        by.update({int(r["id"]): dict(r) for r in
+                   query(f"SELECT {cols} FROM tracks WHERE id IN ({ph})", chunk)})
+        fav.update(int(r["track_id"]) for r in
+                   query(f"SELECT track_id FROM favorites WHERE track_id IN ({ph})", chunk))
+        plays.update({int(r["track_id"]): r for r in query(
+            f"SELECT track_id, COUNT(*) AS n, MAX(played_at) AS last FROM plays "
+            f"WHERE track_id IN ({ph}) GROUP BY track_id", chunk)})
     out = []
     for tid in ids:                     # 保持调用方给的顺序（历史/队列/拖拽都靠它）
         d = by.get(tid)
@@ -574,6 +634,22 @@ def write_gen() -> int:
     """
     with _LOCK:
         return _WRITE_GEN
+
+
+def catalog_gen() -> int:
+    """Generation for list-visible mutations only.
+
+    Queue/history/meta writes must not invalidate a catalog page while music plays.
+    """
+    with _LOCK:
+        return _CATALOG_GEN
+
+
+def mark_catalog_changed() -> None:
+    global _CATALOG_GEN
+    with _LOCK:
+        _CATALOG_GEN += 1
+        _COUNT_CACHE.clear()
 
 
 def track_count(where: List[str], args: List[Any]) -> int:
@@ -613,8 +689,11 @@ def rename_playlist(pid: int, name: str) -> None:
 
 
 def delete_playlist(pid: int) -> None:
-    write("DELETE FROM playlist_items WHERE playlist_id = ?", (pid,))
-    write("DELETE FROM playlists WHERE id = ?", (pid,))
+    # 条目和歌单必须同生共死：独立连接不能看到“条目没了、歌单还在”的半删除态。
+    batch([
+        ("DELETE FROM playlist_items WHERE playlist_id = ?", (pid,)),
+        ("DELETE FROM playlists WHERE id = ?", (pid,)),
+    ])
 
 
 def restore_playlist(snap: Dict[str, Any]) -> int:
@@ -633,27 +712,52 @@ def restore_playlist(snap: Dict[str, Any]) -> int:
     now = time.time()
     raw_id = snap.get("id")
     pid = int(raw_id) if str(raw_id).isdigit() else None
-    if pid is not None and query_one("SELECT id FROM playlists WHERE id = ?", (pid,)):
-        pid = None
-    if query_one("SELECT id FROM playlists WHERE name = ?", (name,)):
-        base, i = name, 2
-        while query_one("SELECT id FROM playlists WHERE name = ?", (f"{base}（恢复 {i}）",)):
-            i += 1
-        name, pid = f"{base}（恢复 {i}）", None
-    new_id = write(
-        "INSERT INTO playlists(id, name, sort_order, created_at, updated_at, pinned) VALUES(?,?,?,?,?,?)",
-        (pid, name, int(snap.get("sort_order") or 0),
-         float(snap.get("created_at") or now), now, 1 if snap.get("pinned") else 0),
-    )
     ids = [int(x) for x in (snap.get("track_ids") or []) if str(x).isdigit()]
-    if ids:
-        ph = ",".join("?" * len(ids))
-        alive = {int(r["id"]) for r in
-                 query(f"SELECT id FROM tracks WHERE id IN ({ph}) AND missing = 0", ids)}
-        batch([("INSERT OR IGNORE INTO playlist_items(playlist_id, track_id, position, added_at)"
-                " VALUES(?,?,?,?)", (new_id, tid, pos, now))
-               for pos, tid in enumerate(ids) if tid in alive])
-    return int(new_id)
+    global _WRITE_GEN, _CATALOG_GEN
+    with _LOCK:
+        c = conn()
+        try:
+            # 名字冲突检查、歌单插入、存活过滤和条目写入共用一次写事务。
+            # 任一条目失败时，刚恢复出来的空歌单也必须一起消失。
+            c.execute("BEGIN IMMEDIATE")
+            if pid is not None and c.execute(
+                    "SELECT id FROM playlists WHERE id = ?", (pid,)).fetchone():
+                pid = None
+            if c.execute("SELECT id FROM playlists WHERE name = ?", (name,)).fetchone():
+                base, i = name, 2
+                while c.execute(
+                        "SELECT id FROM playlists WHERE name = ?",
+                        (f"{base}（恢复 {i}）",)).fetchone():
+                    i += 1
+                name, pid = f"{base}（恢复 {i}）", None
+            cur = c.execute(
+                "INSERT INTO playlists(id, name, sort_order, created_at, updated_at, pinned) "
+                "VALUES(?,?,?,?,?,?)",
+                (pid, name, int(snap.get("sort_order") or 0),
+                 float(snap.get("created_at") or now), now, 1 if snap.get("pinned") else 0),
+            )
+            new_id = int(cur.lastrowid)
+            alive = set()
+            for start in range(0, len(ids), _SQL_CHUNK):
+                chunk = ids[start:start + _SQL_CHUNK]
+                ph = ",".join("?" * len(chunk))
+                alive.update(int(r["id"]) for r in c.execute(
+                    f"SELECT id FROM tracks WHERE id IN ({ph}) AND missing = 0", chunk))
+            for pos, tid in enumerate(ids):
+                if tid in alive:
+                    c.execute(
+                        "INSERT OR IGNORE INTO playlist_items"
+                        "(playlist_id, track_id, position, added_at) VALUES(?,?,?,?)",
+                        (new_id, tid, pos, now),
+                    )
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        _WRITE_GEN += 1
+        _CATALOG_GEN += 1
+        _COUNT_CACHE.clear()
+    return new_id
 
 
 def set_playlist_pinned(pid: int, on: bool) -> None:
@@ -706,7 +810,7 @@ def playlist_tracks(pid: int, limit: int = 0, offset: int = 0,
         f"SELECT {(cols or track_cols('t.'))}, i.position AS pos, i.added_at AS item_added_at "
         f"FROM playlist_items i "
         f"JOIN tracks t ON t.id = i.track_id WHERE i.playlist_id = ? AND t.missing = 0 "
-        f"ORDER BY i.position"
+        f"ORDER BY i.position, i.track_id"
     )
     if limit:
         sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
@@ -794,14 +898,9 @@ def move_in_playlist(pid: int, track_id: int, new_pos: int) -> None:
     ids.remove(track_id)
     new_pos = max(0, min(len(ids), int(new_pos)))
     ids.insert(new_pos, track_id)
-    with _LOCK:
-        c = conn()
-        for i, tid in enumerate(ids):
-            c.execute(
-                "UPDATE playlist_items SET position = ? WHERE playlist_id = ? AND track_id = ?",
-                (i, pid, tid),
-            )
-        c.commit()
+    batch([("UPDATE playlist_items SET position = ? WHERE playlist_id = ? AND track_id = ?",
+            (i, pid, tid)) for i, tid in enumerate(ids)]
+          + [("UPDATE playlists SET updated_at = ? WHERE id = ?", (time.time(), pid))])
 
 
 def playlist_items(pid: int) -> List[sqlite3.Row]:
@@ -842,13 +941,20 @@ def recent_ids(limit: int = 50) -> List[int]:
 
 
 def favorite_rows(limit: int = 0, offset: int = 0, cols: Optional[str] = None) -> List[Dict[str, Any]]:
-    """收藏列表（带 total 由调用方另取）。ORDER BY added_at 走 idx_fav_added。"""
-    sql = "SELECT track_id FROM favorites ORDER BY added_at DESC"
+    """收藏列表；先过滤失效曲目再分页，避免空页和游标不前进。"""
+    sql = ("SELECT f.track_id FROM favorites f JOIN tracks t ON t.id = f.track_id "
+           "WHERE t.missing = 0 ORDER BY f.added_at DESC, f.track_id DESC")
     args: List[Any] = []
     if limit:
         sql += " LIMIT ? OFFSET ?"
         args = [int(limit), int(offset)]
     return tracks_by_ids([int(r["track_id"]) for r in query(sql, args)], cols or TRACK_COLUMNS)
+
+
+def favorite_count() -> int:
+    row = query_one("SELECT COUNT(*) AS n FROM favorites f JOIN tracks t ON t.id = f.track_id "
+                    "WHERE t.missing = 0")
+    return int(row["n"]) if row else 0
 
 
 def recent_rows(limit: int = 60, cols: Optional[str] = None) -> List[Dict[str, Any]]:

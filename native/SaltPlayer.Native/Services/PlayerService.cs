@@ -17,6 +17,8 @@ public sealed class PlayerService
     private readonly DispatcherTimer _poll;
     private readonly DispatcherTimer _saveTick;
     private readonly DispatcherTimer _volumeDebounce;
+    private readonly SemaphoreSlim _queueSaveGate = new(1, 1);
+    private bool _queueSaveDirty;
     private bool _polling;
     private bool _endHandled;
     private int _forcedNext = -1;
@@ -26,6 +28,10 @@ public sealed class PlayerService
     private int _pollFails;
     private bool _shutdown;
     private bool _offlineNotified;
+    private bool _gapless = true;
+    private double _crossfadeSec;
+    private int _nextPreparedGen = -1;
+    private int _crossfadeTriggeredGen = -1;
     private double _volume = 0.8;
 
     public ObservableCollection<Track> Queue { get; } = new();
@@ -116,6 +122,8 @@ public sealed class PlayerService
         Volume = s.Volume;
         Muted = s.Muted;
         PlayMode = string.IsNullOrWhiteSpace(s.PlayMode) ? "list_loop" : s.PlayMode;
+        _gapless = s.Gapless;
+        _crossfadeSec = double.IsFinite(s.CrossfadeSec) ? Math.Clamp(s.CrossfadeSec, 0, 20) : 0;
         Raise();
     }
 
@@ -174,6 +182,8 @@ public sealed class PlayerService
         // 别首、点下一首连跳几首。代际号让飞行中的轮询作废；_endHandled 先 disarm 自动
         // 切歌，等新曲真正起播成功（下方）再 arm。
         var gen = ++_playGen;
+        _nextPreparedGen = -1;
+        _crossfadeTriggeredGen = -1;
         _endHandled = true;
         IsBusy = true;
         LastError = null;
@@ -298,6 +308,48 @@ public sealed class PlayerService
             LastError = e.Message;
             Raise();
         }
+    }
+
+    private int ResolveNextIndex()
+    {
+        if (_forcedNext >= 0 && _forcedNext < Queue.Count && _forcedNext != Index)
+            return _forcedNext;
+        if (PlayMode == "shuffle" && Queue.Count > 1)
+        {
+            var next = Random.Shared.Next(Queue.Count - 1);
+            if (next >= Index) next++;
+            _forcedNext = next;
+            return next;
+        }
+        if (Index + 1 < Queue.Count) return Index + 1;
+        if (PlayMode == "list_loop") return 0;
+        return -1;
+    }
+
+    private async Task<bool> PrepareNextAsync()
+    {
+        if (_nextPreparedGen == _playGen || Queue.Count == 0 || Current is null) return false;
+        var next = ResolveNextIndex();
+        if (next < 0 || next >= Queue.Count || Queue[next].Id == Current.Id) return false;
+        try
+        {
+            var state = await _api.PostAsync<NativeState>("native", new
+            {
+                action = "prepare_next",
+                track_id = Queue[next].Id,
+            }).ConfigureAwait(true);
+            if (state.Ok)
+            {
+                _nextPreparedGen = _playGen;
+                Trace($"prefetch-next id={Queue[next].Id} idx={next}");
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace("prefetch-next failed " + ex.Message);
+        }
+        return false;
     }
 
     public async Task NextAsync(bool auto = false)
@@ -544,6 +596,21 @@ public sealed class PlayerService
             IsPlaying = decision.IsPlaying;
             Position = Math.Max(0, st.Position);
             if (st.Duration > 0) Duration = st.Duration;
+            if (_gapless && IsPlaying && !IsBusy && Duration > 0
+                && Position >= Duration - Math.Max(1.0, _crossfadeSec + 0.5))
+            {
+                var prepared = await PrepareNextAsync().ConfigureAwait(true);
+                var fade = Math.Min(_crossfadeSec, Math.Max(0.1, Duration * 0.45));
+                if (prepared && fade > 0 && Position >= Duration - fade
+                    && _crossfadeTriggeredGen != _playGen)
+                {
+                    _crossfadeTriggeredGen = _playGen;
+                    _endHandled = true;
+                    Trace($"crossfade-next fade={fade:F2} pos={Position:F2}/{Duration:F2}");
+                    await NextAsync(auto: true).ConfigureAwait(true);
+                    return;
+                }
+            }
             if (!IsPlaying && wasPlaying && decision.NaturalEnd && !_endHandled && !IsBusy)
             {
                 Trace("ended-edge auto-next");
@@ -572,7 +639,14 @@ public sealed class PlayerService
             {
                 // 后端真的挂了时不能只是界面定格：给一次明确反馈，而不是让用户以为还在播。
                 _offlineNotified = true;
-                LastError = "音频服务无响应，播放可能已中断。设置 → 关于 → 打开后端日志可排查。";
+                LastError = "音频服务无响应，播放已中断。设置 → 关于 → 打开后端日志可排查。";
+                IsPlaying = false;
+                IsBusy = false;
+                _endHandled = true;
+                SetCurrentFlag(false);
+                _poll.Stop();
+                _saveTick.Stop();
+                Raise();
                 ErrorOccurred?.Invoke(LastError);
             }
         }
@@ -598,20 +672,35 @@ public sealed class PlayerService
 
     private async Task SaveQueueAsync()
     {
-        if (Queue.Count == 0) return;
+        // 播放/拖队/定时保存可能同时触发。单写闸保证旧快照不会晚于新快照落盘；
+        // 写入期间的新变化只合并成紧接着的一次最新快照，不排队一串过期请求。
+        _queueSaveDirty = true;
+        await _queueSaveGate.WaitAsync().ConfigureAwait(true);
         try
         {
-            await _api.PostAsync("queue", new
+            while (_queueSaveDirty)
             {
-                items = Queue.Select(t => t.Id).ToArray(),
-                index = Index,
-                context = Context,
-                track_id = Current?.Id,
-                position = Position,
-            }).ConfigureAwait(true);
+                _queueSaveDirty = false;
+                try
+                {
+                    await _api.PostAsync("queue", new
+                    {
+                        items = Queue.Select(t => t.Id).ToArray(),
+                        index = Index,
+                        context = Context,
+                        track_id = Current?.Id,
+                        position = Position,
+                    }).ConfigureAwait(true);
+                }
+                catch
+                {
+                    if (!_queueSaveDirty) return;
+                }
+            }
         }
-        catch
+        finally
         {
+            _queueSaveGate.Release();
         }
     }
 

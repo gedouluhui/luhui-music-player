@@ -1,6 +1,7 @@
 // Test-only adapters for platform scheduling and HTTP. PlayerService and NativeState
 // are compiled from their production sources. No WinUI window or audio device opens.
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Microsoft.UI.Dispatching
 {
@@ -26,9 +27,12 @@ namespace SaltPlayer.Native.Models
 {
     public sealed class Track
     {
-        public long Id { get; set; }
-        public double? Duration { get; set; }
-        public bool Favorite { get; set; }
+        [JsonPropertyName("id")] public long Id { get; set; }
+        [JsonPropertyName("title")] public string? Title { get; set; }
+        [JsonPropertyName("artist")] public string? Artist { get; set; }
+        [JsonPropertyName("album")] public string? Album { get; set; }
+        [JsonPropertyName("duration")] public double? Duration { get; set; }
+        [JsonPropertyName("favorite")] public bool Favorite { get; set; }
         public bool IsPlaying { get; set; }
     }
     public sealed class SettingsDto
@@ -38,6 +42,28 @@ namespace SaltPlayer.Native.Models
         public string PlayMode { get; set; } = "normal";
         public bool ResumeOnStart { get; set; }
         public long? LastTrack { get; set; }
+        public bool Gapless { get; set; } = true;
+        public double CrossfadeSec { get; set; }
+    }
+    public sealed record UpdateInfo(string PackagePath, string Sha256, bool AllowUnsigned = false,
+        string? PublisherThumbprint = null, string? InstallDirectory = null, object? Manifest = null);
+    public sealed class UpdateResponse
+    {
+        [JsonPropertyName("ok")] public bool Ok { get; set; }
+        [JsonPropertyName("path")] public string? Path { get; set; }
+        [JsonPropertyName("rollback")] public string? Rollback { get; set; }
+        [JsonPropertyName("python_path")] public string? PythonPath { get; set; }
+        [JsonPropertyName("helper_path")] public string? HelperPath { get; set; }
+        [JsonPropertyName("job_path")] public string? JobPath { get; set; }
+        [JsonPropertyName("error")] public string? Error { get; set; }
+    }
+    public sealed class TracksResponse
+    {
+        [JsonPropertyName("ok")] public bool Ok { get; set; }
+        [JsonPropertyName("items")] public List<Track> Items { get; set; } = new();
+        [JsonPropertyName("total")] public int Total { get; set; }
+        [JsonPropertyName("next_cursor")] public string? NextCursor { get; set; }
+        [JsonPropertyName("truncated")] public bool Truncated { get; set; }
     }
     public sealed class QueueResponse
     {
@@ -46,7 +72,7 @@ namespace SaltPlayer.Native.Models
         public string? Context { get; set; }
         public double Position { get; set; }
     }
-    public sealed class OkResponse { public bool Ok { get; set; } }
+    public sealed class OkResponse { [JsonPropertyName("ok")] public bool Ok { get; set; } }
     public sealed class FavoriteResponse { public bool Favorite { get; set; } }
 }
 namespace SaltPlayer.Native.Services

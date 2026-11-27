@@ -63,11 +63,15 @@ public sealed class SettingsDto
     [JsonPropertyName("close_to_tray")] public bool CloseToTray { get; set; } = true;
     [JsonPropertyName("audio_engine")] public string AudioEngine { get; set; } = "chromium";
     [JsonPropertyName("audio_exclusive")] public bool AudioExclusive { get; set; }
+    [JsonPropertyName("audio_strict_bit_perfect")] public bool AudioStrictBitPerfect { get; set; } = true;
     [JsonPropertyName("audio_device")] public int? AudioDevice { get; set; }
+    [JsonPropertyName("audio_device_id")] public string? AudioDeviceId { get; set; }
     [JsonPropertyName("audio_target_rate")] public int AudioTargetRate { get; set; }
     [JsonPropertyName("audio_balance")] public double AudioBalance { get; set; }
     [JsonPropertyName("audio_loudness")] public bool AudioLoudness { get; set; }
     [JsonPropertyName("audio_fade_in")] public double AudioFadeIn { get; set; }
+    [JsonPropertyName("replaygain_mode")] public string ReplayGainMode { get; set; } = "off";
+    [JsonPropertyName("replaygain_preamp")] public double ReplayGainPreamp { get; set; }
     [JsonPropertyName("audio_speakers")] public bool AudioSpeakers { get; set; }
     [JsonPropertyName("audio_speakers_amount")] public double AudioSpeakersAmount { get; set; } = 0.35;
     [JsonPropertyName("audio_dither")] public bool AudioDither { get; set; } = true;
@@ -237,6 +241,19 @@ public sealed class Track : ObservableObject
     [JsonIgnore] public string CoverUrl { get; set; } = "";
     [JsonIgnore] public string TooltipText => $"{TitleText}\n{ArtistText} · {AlbumText}";
 
+    public void RefreshMetadata(Track source)
+    {
+        TrackMetadata.Apply(this, source);
+        foreach (var name in TrackMetadata.Names) Raise(name);
+        Raise(nameof(TitleText));
+        Raise(nameof(ArtistText));
+        Raise(nameof(AlbumText));
+        Raise(nameof(DurationText));
+        Raise(nameof(FormatBadge));
+        Raise(nameof(QualityDetail));
+        Raise(nameof(TooltipText));
+    }
+
     // 不缓存 BitmapImage：某次加载失败（后端并发生成缩略图撞车等）时，x:Bind
     // 重新实现这一行会重新取值并重试，而不是把失败对象永久留在曲目上。
     [JsonIgnore] public Microsoft.UI.Xaml.Media.ImageSource? CoverImage =>
@@ -334,6 +351,8 @@ public sealed class TracksResponse
     [JsonPropertyName("ok")] public bool Ok { get; set; }
     [JsonPropertyName("items")] public List<Track> Items { get; set; } = new();
     [JsonPropertyName("total")] public int Total { get; set; }
+    [JsonPropertyName("next_cursor")] public string? NextCursor { get; set; }
+    [JsonPropertyName("truncated")] public bool Truncated { get; set; }
 }
 
 public sealed class AlbumsResponse
@@ -412,6 +431,40 @@ public sealed class PurgeResponse
     [JsonPropertyName("removed")] public int Removed { get; set; }
 }
 
+public sealed record UpdateInfo(string PackagePath, string Sha256, bool AllowUnsigned = false,
+    string? PublisherThumbprint = null, string? InstallDirectory = null, object? Manifest = null);
+
+public sealed class UpdateResponse
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("path")] public string? Path { get; set; }
+    [JsonPropertyName("rollback")] public string? Rollback { get; set; }
+    [JsonPropertyName("python_path")] public string? PythonPath { get; set; }
+    [JsonPropertyName("helper_path")] public string? HelperPath { get; set; }
+    [JsonPropertyName("job_path")] public string? JobPath { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+public sealed class BackupInfo
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("bytes")] public long Bytes { get; set; }
+    [JsonPropertyName("mtime")] public double Mtime { get; set; }
+}
+
+public sealed class IntegrityResult
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("detail")] public string? Detail { get; set; }
+}
+
+public sealed class BackupStatusResponse
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("backups")] public List<BackupInfo> Backups { get; set; } = new();
+    [JsonPropertyName("integrity")] public IntegrityResult Integrity { get; set; } = new();
+}
+
 public sealed class ScanStartResponse
 {
     [JsonPropertyName("ok")] public bool Ok { get; set; }
@@ -433,6 +486,7 @@ public sealed class AudioDevice
     [JsonPropertyName("rate")] public int Rate { get; set; }
     [JsonPropertyName("channels")] public int Channels { get; set; }
     [JsonPropertyName("is_default")] public bool IsDefault { get; set; }
+    [JsonPropertyName("wasapi_id")] public string? WasapiId { get; set; }
 }
 
 public sealed class DevicesResponse

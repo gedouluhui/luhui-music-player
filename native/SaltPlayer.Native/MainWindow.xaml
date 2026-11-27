@@ -306,6 +306,7 @@
                                 <FontIcon Glyph="&#xE721;" FontSize="14" Margin="12,0,0,0"
                                           Foreground="{StaticResource TextTertiaryBrush}" VerticalAlignment="Center" />
                                 <TextBox x:Name="SearchBox" Grid.Column="1" Background="Transparent"
+                                         AutomationProperties.Name="搜索歌曲、专辑或艺术家"
                                          BorderThickness="0" PlaceholderText="搜索歌曲、专辑、艺术家"
                                          FontSize="12.5" VerticalContentAlignment="Center"
                                          TextChanged="SearchBox_TextChanged" />
@@ -330,11 +331,13 @@
                             <FontIcon x:Name="SortDirGlyph" Glyph="&#xE70E;" FontSize="12" />
                         </Button>
                         <Button x:Name="AzToggle" Style="{StaticResource GhostButtonStyle}"
+                                AutomationProperties.Name="按拼音 A 到 Z 浏览"
                                 Width="38" Padding="0" Click="AzToggle_Click" Visibility="Collapsed"
                                 ToolTipService.ToolTip="按拼音 A–Z 浏览">
                             <TextBlock Text="A–Z" FontSize="11" FontWeight="SemiBold" />
                         </Button>
                         <Button x:Name="PlayAllButton" Style="{StaticResource PrimaryButtonStyle}"
+                                AutomationProperties.Name="播放全部歌曲"
                                 Width="86" Padding="14,0" Click="PlayAll_Click" Visibility="Collapsed">
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <FontIcon Glyph="&#xE768;" FontSize="12" />
@@ -342,6 +345,7 @@
                             </StackPanel>
                         </Button>
                         <Button x:Name="ShuffleButton" Style="{StaticResource GhostButtonStyle}"
+                                AutomationProperties.Name="随机播放全部歌曲"
                                 Width="38" Padding="0" Click="Shuffle_Click" Visibility="Collapsed"
                                 ToolTipService.ToolTip="随机播放">
                             <FontIcon Glyph="&#xE8B1;" FontSize="14" />
@@ -922,6 +926,32 @@
                                     <Grid>
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="无缝播放" Style="{StaticResource TitleText}" />
+                                            <TextBlock Text="提前解码下一首头部，减少切歌空档" Style="{StaticResource CaptionText}" />
+                                        </StackPanel>
+                                        <ToggleSwitch x:Name="SetGapless" Grid.Column="1" Style="{StaticResource SettingToggleStyle}" Toggled="SetGapless_Toggled" />
+                                    </Grid>
+                                    <Grid x:Name="SetCrossfadeRow">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="交叉淡化" Style="{StaticResource TitleText}" />
+                                            <TextBlock Text="原生引擎下一首提前叠入 · 0 秒为关闭" Style="{StaticResource CaptionText}" />
+                                        </StackPanel>
+                                        <ComboBox x:Name="SetCrossfade" Grid.Column="1" Width="150" Height="34" FontSize="12.5"
+                                                  CornerRadius="10" SelectionChanged="SetCrossfade_Changed">
+                                            <ComboBoxItem Content="关闭" Tag="0" />
+                                            <ComboBoxItem Content="2 秒" Tag="2" />
+                                            <ComboBoxItem Content="4 秒" Tag="4" />
+                                            <ComboBoxItem Content="6 秒" Tag="6" />
+                                            <ComboBoxItem Content="8 秒" Tag="8" />
+                                            <ComboBoxItem Content="10 秒" Tag="10" />
+                                            <ComboBoxItem Content="15 秒" Tag="15" />
+                                            <ComboBoxItem Content="20 秒" Tag="20" />
+                                        </ComboBox>
+                                    </Grid>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
                                             <TextBlock Text="播放速度" Style="{StaticResource TitleText}" />
                                             <TextBlock x:Name="SetRateText" Text="1.00×" Style="{StaticResource CaptionText}" />
                                         </StackPanel>
@@ -979,6 +1009,36 @@
                                             <TextBlock Text="24 位源落 16 位容器时降低量化失真 · 下一首生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <ToggleSwitch x:Name="SetDither" Grid.Column="1" Style="{StaticResource SettingToggleStyle}" Toggled="SetDither_Toggled" />
+                                    </Grid>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="ReplayGain" Style="{StaticResource TitleText}" />
+                                            <TextBlock Text="按曲轨或专辑标签统一响度 · 下一首生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ComboBox x:Name="SetReplayGain" Grid.Column="1" Width="150" Height="34" FontSize="12.5"
+                                                  CornerRadius="10" SelectionChanged="SetReplayGain_Changed">
+                                            <ComboBoxItem Content="关闭" Tag="off" />
+                                            <ComboBoxItem Content="曲轨" Tag="track" />
+                                            <ComboBoxItem Content="专辑" Tag="album" />
+                                        </ComboBox>
+                                    </Grid>
+                                    <Grid x:Name="SetReplayGainPreampRow">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="ReplayGain 预增益" Style="{StaticResource TitleText}" />
+                                            <TextBlock x:Name="SetReplayGainPreampText" Text="0.0 dB" Style="{StaticResource CaptionText}" />
+                                        </StackPanel>
+                                        <Slider x:Name="SetReplayGainPreamp" Grid.Column="1" Width="200" Style="{StaticResource SettingSliderStyle}"
+                                                Minimum="-12" Maximum="12" StepFrequency="0.5" ValueChanged="SetReplayGainPreamp_Changed" />
+                                    </Grid>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="严格逐位直通" Style="{StaticResource TitleText}" />
+                                            <TextBlock Text="独占且无处理时关闭内部淡入 · 下一首生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ToggleSwitch x:Name="SetStrictBitPerfect" Grid.Column="1" Style="{StaticResource SettingToggleStyle}" Toggled="SetStrictBitPerfect_Toggled" />
                                     </Grid>
                                     <Grid>
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
@@ -1140,6 +1200,29 @@
                                             </StackPanel>
                                         </Button>
                                     </Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Style="{StaticResource GhostButtonStyle}" Height="32" Padding="12,0"
+                                                Click="BackupLibrary_Click" ToolTipService.ToolTip="创建曲库 SQLite 在线备份">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon Glyph="&#xE105;" FontSize="11" />
+                                                <TextBlock Text="备份曲库" FontSize="12.5" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource GhostButtonStyle}" Height="32" Padding="12,0"
+                                                Click="CheckIntegrity_Click" ToolTipService.ToolTip="检查曲库数据库完整性">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon Glyph="&#xE73E;" FontSize="11" />
+                                                <TextBlock Text="检查完整性" FontSize="12.5" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource GhostButtonStyle}" Height="32" Padding="12,0"
+                                                Click="RestoreBackup_Click" ToolTipService.ToolTip="从应用备份目录恢复曲库">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon Glyph="&#xE7A7;" FontSize="11" />
+                                                <TextBlock Text="恢复最近备份" FontSize="12.5" />
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
                                     <Grid>
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel VerticalAlignment="Center" Spacing="2">
@@ -1425,8 +1508,8 @@
                                     FontSize="15" Click="ShuffleToggle_Click" ToolTipService.ToolTip="随机播放">
                                 <FontIcon Glyph="&#xE8B1;" FontSize="15" />
                             </Button>
-                            <Button Style="{StaticResource IconButtonStyle}" Width="38" Height="38" FontSize="18"
-                                    Click="Prev_Click" ToolTipService.ToolTip="上一首">
+                            <Button x:Name="PrevButton" Style="{StaticResource IconButtonStyle}" Width="38" Height="38" FontSize="18"
+                                    AutomationProperties.Name="上一首" Click="Prev_Click" ToolTipService.ToolTip="上一首">
                                 <FontIcon Glyph="&#xE892;" FontSize="18" />
                             </Button>
                             <Button x:Name="PlayButton" Width="46" Height="46" CornerRadius="23"
@@ -1434,8 +1517,8 @@
                                     Click="PlayPause_Click" ToolTipService.ToolTip="播放 / 暂停">
                                 <FontIcon x:Name="PlayGlyph" Glyph="&#xE768;" FontSize="18" Foreground="{StaticResource PlayButtonFgBrush}" />
                             </Button>
-                            <Button Style="{StaticResource IconButtonStyle}" Width="38" Height="38" FontSize="18"
-                                    Click="Next_Click" ToolTipService.ToolTip="下一首">
+                            <Button x:Name="NextButton" Style="{StaticResource IconButtonStyle}" Width="38" Height="38" FontSize="18"
+                                    AutomationProperties.Name="下一首" Click="Next_Click" ToolTipService.ToolTip="下一首">
                                 <FontIcon Glyph="&#xE893;" FontSize="18" />
                             </Button>
                             <Button x:Name="RepeatToggle" Style="{StaticResource IconButtonStyle}" Width="34" Height="34"
@@ -1480,7 +1563,7 @@
                                 VerticalAlignment="Center" ValueChanged="VolumeSlider_ValueChanged"
                                 IsThumbToolTipEnabled="False" />
                         <Button x:Name="QueueButton" Grid.Column="3" Style="{StaticResource IconButtonStyle}" Width="34" Height="34"
-                                ToolTipService.ToolTip="播放队列">
+                                AutomationProperties.Name="播放队列" ToolTipService.ToolTip="播放队列">
                             <Button.Flyout>
                                 <Flyout x:Name="QueueFlyout" Placement="TopEdgeAlignedRight">
                                     <Flyout.FlyoutPresenterStyle>
@@ -1577,7 +1660,7 @@
                             <FontIcon Glyph="&#xE121;" FontSize="15" />
                         </Button>
                         <Button x:Name="LyricsButton" Grid.Column="5" Style="{StaticResource IconButtonStyle}" Width="34" Height="34"
-                                Click="Lyrics_Click" ToolTipService.ToolTip="歌词">
+                                AutomationProperties.Name="歌词" Click="Lyrics_Click" ToolTipService.ToolTip="歌词">
                             <FontIcon Glyph="&#xE8AC;" FontSize="15" />
                         </Button>
                     </Grid>

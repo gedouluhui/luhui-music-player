@@ -19,12 +19,13 @@ no scraping, no accounts, no DRM.
 
 ## Highlights
 
-- **Native shell, not a web wrapper.** WinUI 3 / .NET 8 with a hand-drawn title bar, sidebar and transport.
+- **Native shell, not a web wrapper.** WinUI 3 / .NET 10 with a hand-drawn title bar, sidebar and transport.
 - **Local audio service.** Python listens on `127.0.0.1` only: library scan, tags, cover art, lyrics,
   SQLite, and playback through the non-native engine.
 - **WASAPI output.** Shared or exclusive; exclusive bypasses the system mixer and can follow the source
   sample rate for bit-perfect output. TPDF dither only when a 24-bit source lands in a 16-bit container.
-- **DSP**: 10-band EQ, loudness normalisation, balance, fade-in, 0.5–2× speed.
+- **DSP**: 10-band EQ, ReplayGain, loudness normalisation, balance, fade-in, 0.5–2× speed.
+- **Gapless and crossfade**: native next-track prefetch and 0–20 second equal-power transitions.
 - **Library**: incremental scan, album/artist/folder/genre, A–Z jump, search, favourites, playlists, queue.
 - **Lyrics**: embedded, sidecar `.lrc`, manual attach; `[offset:]`, multiple timestamps per line, bilingual
   second line; lyrics page, rolling lyrics in the bar, fullscreen lyrics, always-on-top desktop lyrics.
@@ -40,23 +41,27 @@ actually decode depends on the FFmpeg build on your machine. The UI never claims
 
 ## Build from source
 
-Needs **Windows 10 1809+ / 11 x64** and **Python 3.10+**.
+Needs **Windows 10 1809+ / 11 x64** and **Python 3.12+**.
 
 ```bat
 git clone https://github.com/gedouluhui/luhui-music-player.git
 cd luhui-music-player
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.lock
 ```
 
-Native shell (recommended; needs .NET SDK 8, Windows App SDK restores via NuGet):
+Native shell (recommended; needs .NET SDK 10, Windows App SDK restores via NuGet):
 
 ```bat
 dotnet build native\SaltPlayer.Native\SaltPlayer.Native.csproj -c Release -p:Platform=x64
 ```
 
-Output: `native\SaltPlayer.Native\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\LuHuiMusic.exe`.
+Output: `native\SaltPlayer.Native\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\LuHuiMusic.exe`.
 The shell finds `salt_player.py` next to the project and launches it with the system Python;
-set `SALTPLAYER_PYTHON` if Python isn't on PATH.
+set `SALTPLAYER_PYTHON` if Python isn't on PATH. To attach the native shell to an external backend,
+set `SALTPLAYER_NATIVE_API=http://127.0.0.1:<port>` and provide its token through
+`SALTPLAYER_NATIVE_TOKEN` (or `SALTPLAYER_API_TOKEN`); tokenless external attachment is rejected.
+Portable updates also require `SALTPLAYER_INSTALL_DIR` to authorize the target and
+`SALTPLAYER_RELEASE_PUBLIC_KEY` to pin the release signer.
 
 Browser / dev mode (no build step, edit `web/` and refresh):
 
@@ -66,8 +71,8 @@ python salt_player.py --server
 
 ## Data location
 
-`%LOCALAPPDATA%\SaltPlayerPro\` — `library.sqlite3`, `settings.json`, `server.port`, `crash.log` (only if
-something failed). The folder name predates the rename on purpose: upgrading never wipes your library.
+`%LOCALAPPDATA%\SaltPlayerPro\` — `library.sqlite3`, `settings.json`, `server.port`, rotating `logs/`,
+SQLite `backups/`, and verified `updates/`. The folder name predates the rename on purpose: upgrading never wipes your library.
 Set `SALTPLAYER_DATA` to relocate the whole data root.
 
 ## Known limits
@@ -84,10 +89,19 @@ Set `SALTPLAYER_DATA` to relocate the whole data root.
 Third-party components: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). FFmpeg binaries are not committed;
 `imageio-ffmpeg` provides a runtime build whose licence depends on the build (LGPL 2.1+ or GPL 2+).
 
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Audio](docs/audio.md)
+- [Testing](docs/testing.md)
+- [Accessibility](docs/accessibility.md)
+- [Release](docs/release.md)
+- [Changelog](CHANGELOG.md)
+
 ## Feedback
 
 Open an [issue](../../issues) with your Windows version, player version/commit, sound card and driver,
-whether exclusive mode was on, and `%LOCALAPPDATA%\SaltPlayerPro\crash.log` if present.
+whether exclusive mode was on, and the latest logs under `%LOCALAPPDATA%\SaltPlayerPro\logs\`.
 
 ---
 

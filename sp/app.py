@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional
 from . import api, db, playback, scanner
 from .config import APP_NAME, data_root, normalize_path, port_path
 
-MUTEX_PREFIX = "Global\\SaltPlayerPro_SingleInstance_"
+MUTEX_PREFIX = "Global\\LuHuiMusic.SingleInstance.Mutex."
 ERROR_ALREADY_EXISTS = 183
 
 
@@ -30,8 +30,8 @@ ERROR_ALREADY_EXISTS = 183
 def _mutex_name() -> str:
     """One lock per data root: two profiles / an isolated audit instance may coexist,
     while a second launch on the same library is still refused."""
-    root = str(data_root()).casefold().encode("utf-8")
-    return MUTEX_PREFIX + hashlib.sha1(root).hexdigest()[:12]
+    root = os.path.abspath(str(data_root())).casefold().encode("utf-8")
+    return MUTEX_PREFIX + hashlib.sha256(root).hexdigest()[:16].upper()
 
 
 def _mutex_acquire():
@@ -1061,6 +1061,13 @@ def run_server_only(print_url: bool = True, port: Optional[int] = None) -> int:
     ``port`` is for the native shell: it binds a known port instead of publishing one
     through server.port, so the UI can poll readiness without racing other instances.
     """
+    if os.environ.get("SALTPLAYER_NATIVE_SHELL") != "1":
+        ok, _mutex = acquire_single_instance()
+        if not ok:
+            if focus_running_instance():
+                return 0
+            print("已有一个实例在运行，但无法激活它的窗口。")
+            return 0
     db.conn()
     server = api.Server(port)
     url = server.start()

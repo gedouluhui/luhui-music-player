@@ -36,6 +36,14 @@ Test("error detail has a bounded display length", () =>
     Check(state.Error!.Length <= 1024, "unbounded error display");
 });
 Test("duplicate error detail is rejected instead of ambiguous interpretation", () => Reject("{\"detail\":\"first\",\"detail\":\"second\"}"));
+Test("cached track metadata refreshes without replacing object identity", () =>
+{
+    var cached = new Track { Id = 7, Title = "old", Duration = 10 };
+    var fresh = new Track { Id = 7, Title = "new", Duration = 20, Favorite = true };
+    SaltPlayer.Native.Models.TrackMetadata.Apply(cached, fresh);
+    Check(cached.Title == "new" && cached.Duration == 20 && cached.Favorite,
+        "cached metadata stayed stale");
+});
 
 object Decision(NativeState state)
 {
@@ -96,6 +104,8 @@ const string ErrorState = "{\"ok\":true,\"playing\":false,\"position\":2,\"durat
 }
 Task Poll(SaltPlayer.Native.Services.PlayerService player) => (Task)player.GetType()
     .GetMethod("PollAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(player, null)!;
+Task SaveQueue(SaltPlayer.Native.Services.PlayerService player) => (Task)player.GetType()
+    .GetMethod("SaveQueueAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(player, null)!;
 Test("real PlayerService refuses failed play response", () =>
 {
     var (player, api) = Service();
@@ -166,6 +176,182 @@ Test("removing pending current track cancels busy generation", () =>
     Check(player.IsPlaying, "remaining track is not playable");
 });
 
+Test("clearing the queue persists an empty queue", () =>
+{
+    var (player, api) = Service();
+    player.PlayFromAsync(new[] { new Track { Id=1, Duration=100 } }, 0, "fixture").GetAwaiter().GetResult();
+    player.ClearQueueAsync(keepCurrent: false).GetAwaiter().GetResult();
+    var call = api.Calls.LastOrDefault(x => x.Path == "queue");
+    Check(call.Payload.Contains("\"items\":[]"), "empty queue was not sent to the backend");
+});
+
+Test("queue saves are serialized and coalesce changes made during a save", () =>
+{
+    var (player, api) = Service();
+    player.Queue.Add(new Track { Id = 1, Duration = 100 });
+    var entered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var active = 0;
+    var maxActive = 0;
+    api.Handler = async (_, path, _) =>
+    {
+        if (path != "queue") return "{\"ok\":true}";
+        var now = Interlocked.Increment(ref active);
+        var observed = Volatile.Read(ref maxActive);
+        while (now > observed && Interlocked.CompareExchange(ref maxActive, now, observed) != observed)
+            observed = Volatile.Read(ref maxActive);
+        try
+        {
+            if (now == 1)
+            {
+                entered.SetResult("ready");
+                await release.Task;
+            }
+            return "{\"ok\":true}";
+        }
+        finally { Interlocked.Decrement(ref active); }
+    };
+
+    var first = SaveQueue(player);
+    entered.Task.Wait(TimeSpan.FromSeconds(2));
+    player.Queue.Add(new Track { Id = 2, Duration = 100 });
+    var second = SaveQueue(player);
+    Check(Volatile.Read(ref maxActive) == 1, "queue writes overlapped and could persist out of order");
+    release.SetResult("done");
+    Task.WaitAll(first, second);
+    var queueCalls = api.Calls.Where(c => c.Path == "queue").ToArray();
+    Check(queueCalls.Length == 2, "concurrent queue saves were not coalesced into one follow-up write");
+    Check(queueCalls[^1].Payload.Contains("\"items\":[1,2]"), "latest queue mutation was not persisted: " + queueCalls[^1].Payload);
+});
+
+Test("offline polling stops playback instead of leaving a frozen playing state", () =>
+{
+    var (player, api) = Service();
+    player.PlayFromAsync(new[] { new Track { Id=1, Duration=100 } }, 0, "fixture").GetAwaiter().GetResult();
+    api.Handler = (_, _, _) => throw new System.Net.Http.HttpRequestException("offline");
+    for (int i=0;i<6;i++) Poll(player).GetAwaiter().GetResult();
+    Check(!player.IsPlaying && !player.IsBusy, "offline playback remained active");
+    Check(player.LastError?.Contains("无响应") == true, "offline state was not surfaced");
+});
+
+Test("near track end prepares the next track for gapless playback", () =>
+{
+    var (player, api) = Service();
+    player.ApplySettings(new SaltPlayer.Native.Models.SettingsDto { Gapless = true, CrossfadeSec = 0 });
+    player.PlayFromAsync(new[] { new Track { Id=1, Duration=100 }, new Track { Id=2, Duration=100 } }, 0, "fixture").GetAwaiter().GetResult();
+    api.Handler = (_, path, _) => Task.FromResult(path == "native/state"
+        ? "{\"ok\":true,\"playing\":true,\"position\":9.4,\"duration\":10,\"ended\":false}" : GoodState);
+    Poll(player).GetAwaiter().GetResult();
+    Check(api.Calls.Any(c => c.Path == "native" && c.Payload.Contains("prepare_next")
+        && c.Payload.Contains("\"track_id\":2")), "next track was not prefetched");
+});
+
+Test("crossfade switches before natural end after prefetch", () =>
+{
+    var (player, api) = Service();
+    player.ApplySettings(new SaltPlayer.Native.Models.SettingsDto { Gapless = true, CrossfadeSec = 2 });
+    player.PlayFromAsync(new[] { new Track { Id=1, Duration=100 }, new Track { Id=2, Duration=100 } }, 0, "fixture").GetAwaiter().GetResult();
+    api.Handler = (_, path, _) => Task.FromResult(path == "native/state"
+        ? "{\"ok\":true,\"playing\":true,\"position\":98.5,\"duration\":100,\"ended\":false}" : GoodState);
+    Poll(player).GetAwaiter().GetResult();
+    Check(player.Current?.Id == 2 && player.IsPlaying, "crossfade did not advance to the prepared track");
+});
+
+Test("library catalog releases loaded pages when its view is left", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    api.Handler = (_, path, _) => Task.FromResult(JsonSerializer.Serialize(new { ok = true,
+        items = new[] { new { id = 1, title = "Song" } }, total = 1, next_cursor = (string?)null }));
+    var catalog = new SaltPlayer.Native.Services.LibraryCatalog(api);
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 1, "catalog fixture did not load");
+    catalog.ReleasePages();
+    Check(catalog.Items.Count == 0 && catalog.Total == 0 && catalog.NextCursor is null,
+        "leaving the view retained loaded track pages");
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 1, "catalog could not reload after release");
+});
+
+Test("library catalog restarts from page one when a cursor goes stale", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    var second = false;
+    api.Handler = (_, path, _) =>
+    {
+        if (path.Contains("cursor=c2"))
+        {
+            second = true;
+            throw new System.Net.Http.HttpRequestException("GET tracks → 409 {\\\"error\\\":\\\"cursor_stale\\\"}");
+        }
+        return Task.FromResult(JsonSerializer.Serialize(new { ok = true,
+            items = new[] { new { id = 1, title = "Song" } }, total = 2,
+            next_cursor = second ? null : "c2" }));
+    };
+    var catalog = new SaltPlayer.Native.Services.LibraryCatalog(api);
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    catalog.LoadNextPageAsync().GetAwaiter().GetResult();
+    Check(second && catalog.Items.Count == 1 && catalog.Items[0].Id == 1,
+        "stale cursor did not restart cleanly");
+});
+
+Test("stale cursor recovery cannot repopulate a released catalog", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    SaltPlayer.Native.Services.LibraryCatalog? catalog = null;
+    api.Handler = (_, path, _) =>
+    {
+        if (path.Contains("cursor=c2"))
+        {
+            catalog!.ReleasePages();
+            throw new System.Net.Http.HttpRequestException("GET tracks → 409 cursor_stale");
+        }
+        return Task.FromResult(JsonSerializer.Serialize(new { ok = true,
+            items = new[] { new { id = 1, title = "Song" } }, total = 2, next_cursor = "c2" }));
+    };
+    catalog = new SaltPlayer.Native.Services.LibraryCatalog(api);
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    catalog.LoadNextPageAsync().GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 0 && catalog.NextCursor is null,
+        "stale recovery repopulated a view that had been released");
+});
+
+Test("library catalog loads cursor pages without materializing the full library", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    api.Handler = (_, path, _) =>
+    {
+        var offset = path.Contains("cursor=c2") ? 200 : 0;
+        var items = Enumerable.Range(offset + 1, 200)
+            .Select(id => new { id, title = "Song " + id }).ToArray();
+        return Task.FromResult(JsonSerializer.Serialize(new { ok = true, items, total = 1000,
+            next_cursor = offset == 0 ? "c2" : null, truncated = false }));
+    };
+    var catalog = new SaltPlayer.Native.Services.LibraryCatalog(api);
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 200 && catalog.Total == 1000, "first catalog page incomplete");
+    catalog.LoadNextPageAsync().GetAwaiter().GetResult();
+    Check(catalog.Items.Count == 400 && catalog.NextCursor is null, "second catalog page incomplete");
+    Check(catalog.Items[0].Id == 1 && catalog.Items[199].Id == 200 && catalog.Items[200].Id == 201,
+        "cursor pages overlapped or skipped");
+});
+
+Test("update service prepares an out-of-process helper instead of swapping a running image", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    api.Handler = (_, _, _) => Task.FromResult(
+        "{\"ok\":true,\"python_path\":\"pythonw.exe\",\"helper_path\":\"update_helper.py\",\"job_path\":\"job.json\"}");
+    var service = new SaltPlayer.Native.Services.UpdateService(api);
+    var started = 0;
+    var exits = 0;
+    service.ProcessStarter = _ => { started++; return true; };
+    service.ExitRequested += () => exits++;
+    var ok = service.CheckAndApplyAsync(new SaltPlayer.Native.Models.UpdateInfo(
+        "C:/updates/app.zip", new string('a', 64), false)).GetAwaiter().GetResult();
+    Check(ok && started == 1 && exits == 1, "prepared helper was not launched before exit");
+    Check(api.Calls.Count == 1 && api.Calls[0].Path == "update/prepare",
+        "running installation was modified through a guarded API");
+});
+
 string? ProtocolError(string json)
 {
     var type = typeof(NativeState).Assembly.GetType("SaltPlayer.Native.Models.ApiProtocol");
@@ -227,6 +413,12 @@ foreach (var key in new[] { "Delete", "Up", "Down", "Left", "Right", "Space", "N
         Check(!(bool)PresentationCall("AllowsGlobalShortcut", input, false, true, false), "stole control keyboard input"));
 }
 Test("Delete never clears queue globally", () => Check(!(bool)PresentationCall("AllowsGlobalShortcut","Delete",false,false,false), "destructive global shortcut"));
+Test("context menu keys are recognized without stealing normal keys", () =>
+{
+    Check((bool)PresentationCall("IsContextMenuKey", "Menu", false), "Menu key rejected");
+    Check((bool)PresentationCall("IsContextMenuKey", "F10", true), "Shift+F10 rejected");
+    Check(!(bool)PresentationCall("IsContextMenuKey", "F10", false), "bare F10 intercepted");
+});
 Test("unfocused transport keyboard remains available", () => Check((bool)PresentationCall("AllowsGlobalShortcut","Space",false,false,false), "transport shortcut lost"));
 Test("typing and modified shortcuts are not intercepted", () =>
 {

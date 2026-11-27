@@ -1,0 +1,27 @@
+# 测试
+
+## 本地运行
+
+```bash
+python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs,update,performance,a11y --dotnet /path/to/dotnet
+```
+
+- `static`：Python 编译检查。
+- `unit`：全部 unittest，包括协议、事务、扫描、分页、ReplayGain、备份、诊断、安全与 Node.js Web 游标契约。
+- `contracts`：把生产 C# 模型与 PlayerService 复制到独立测试项目执行，不启动 WinUI。
+- `audio`：`tools/test_audioplay.py`，离线 PCM、fake stream、变异对照，不开真实设备。
+- `lyrics`：示例 LRC 解析。
+- `sbom`：运行时依赖与许可证清单。
+- `docs`：文档非空、无旧 Runtime/占位符、版本一致且关键主题齐全。
+- `update`：更新清单、发布者指纹、分离 RSA 签名、进程外作业、原子替换与失败回滚。
+- `performance`：1200 首夹具上的分页、排序、收藏过滤与长队列恢复。
+- `a11y`：主要控件读屏名称、系统焦点视觉与高对比配色契约。
+- `ui`：.NET 10 Release 构建、生成示例曲库、私有桌面启动与截图，不抢用户前台。
+
+## 验收纪律
+
+- 新行为先写失败测试，再实现。
+- 测试使用临时 `SALTPLAYER_DATA`，不接触真实曲库。
+- 测试必须命中生产函数；mock 只替代设备、网络或文件选择器。
+- 关键判据配变异对照，注坏后必须翻红。
+- 通过日志区分「已测」「未测」「环境阻塞」，不把跳过写成通过。

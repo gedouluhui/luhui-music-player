@@ -99,7 +99,7 @@ const uniq = (a) => Array.from(new Set(a));
    300 行 ≈ 14 屏，滚到底由 setupPaging 再补一页，用户永远看不到「加载」这件事。
    点「播放全部」不受这个数限制：那是显式要整串，走 fetchAll() 一次取满（服务端 cap 5000）。 */
 const LIST_PAGE = 300;
-const FETCH_ALL = 5000;
+const FETCH_PAGE = 1000;
 
 /* 变速区间。椒盐音乐能做到 4×，本地内核这条链路的实际上限是 Chromium 的
    playbackRate 上限（远超 4），所以 4× 不是妥协值；0.5× 以下人声会开始出「跳字」，
@@ -1797,6 +1797,31 @@ function renderTracks(container, tracks, opts = {}) {
      fetchAll —— 「播放全部/随机」这类显式要整串的动作走它，不受 LIST_PAGE 限制。
    为什么必须分页而不是「limit 写大一点」：2000 首的歌单实测整页 JSON 1.3 MB、
    2000 个 DOM 行 × 5 个监听器，而首屏按 --row-h 46px 只装得下十几行。 */
+function trackPageUrl(url, cursor) {
+  const sep = url.indexOf('?') >= 0 ? '&' : '?';
+  return `${url}${sep}limit=${FETCH_PAGE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+}
+
+async function fetchAllTracks(url) {
+  const rows = [];
+  let cursor = null;
+  let restarted = false;
+  while (true) {
+    const page = await api(trackPageUrl(url, cursor));
+    if (page.error === 'cursor_stale') {
+      if (restarted) throw new Error('曲库在加载期间持续变化，请重试');
+      rows.length = 0;
+      cursor = null;
+      restarted = true;
+      continue;
+    }
+    rows.push(...(page.items || []));
+    cursor = page.next_cursor || null;
+    if (!cursor) break;
+  }
+  return rows;
+}
+
 async function pagedTracks(container, url, emptyMsg, opts = {}) {
   const sep = url.indexOf('?') >= 0 ? '&' : '?';
   const page = (offset) => api(`${url}${sep}limit=${LIST_PAGE}&offset=${offset}`);
@@ -1807,7 +1832,7 @@ async function pagedTracks(container, url, emptyMsg, opts = {}) {
   if (items.length) setupPaging(container, page, items, total, opts);
   return {
     items, total,
-    fetchAll: async () => ((await api(`${url}${sep}limit=${FETCH_ALL}`)).items) || [],
+    fetchAll: () => fetchAllTracks(url),
   };
 }
 
@@ -2192,7 +2217,7 @@ function playQuery(url, context, shuffle) {
   return async () => {
     const sep = url.indexOf('?') >= 0 ? '&' : '?';
     let rows = [];
-    try { rows = ((await api(`${url}${sep}limit=${FETCH_ALL}`)).items) || []; }
+    try { rows = await fetchAllTracks(url); }
     catch (e) { return toast('取歌曲列表失败：' + e.message, 'err'); }
     if (!rows.length) return toast('这里还没有歌');
     playFrom(shuffle ? shuffled(rows) : rows, 0, context);
@@ -3767,8 +3792,8 @@ function wireControls() {
   $('#btnMode').onclick = cycleMode;
   $('#fsMode').onclick = cycleMode;
   $('#btnShuffleAll').onclick = async () => {
-    const r = await api('tracks?limit=5000');
-    if (r.items.length) playFrom(shuffled(r.items), 0, '所有歌曲（随机）');
+    const rows = await fetchAllTracks('tracks');
+    if (rows.length) playFrom(shuffled(rows), 0, '所有歌曲（随机）');
   };
   $('#btnFav').onclick = $('#btnFav2').onclick = () => S.track && toggleFav(S.track);
   $('#fsFav').onclick = () => S.track && toggleFav(S.track);
