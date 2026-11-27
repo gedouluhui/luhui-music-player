@@ -1,9 +1,10 @@
 param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "1.2.0",
     [Parameter(Mandatory = $true)]
     [string]$PythonDir,
     [string]$OutputRoot = "dist",
-    [string]$Dotnet = "dotnet"
+    [string]$Dotnet = "dotnet",
+    [switch]$NoZip
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,16 +54,22 @@ if ($LASTEXITCODE -ne 0) { throw "locked Python dependency install failed" }
 
 python (Join-Path $Root "packaging/verify_portable.py") $Stage --create-manifest
 if ($LASTEXITCODE -ne 0) { throw "manifest creation failed" }
-python (Join-Path $Root "packaging/verify_portable.py") $Stage --zip $Zip
-if ($LASTEXITCODE -ne 0) { throw "deterministic ZIP creation failed" }
-python (Join-Path $Root "packaging/verify_portable.py") $Zip
-if ($LASTEXITCODE -ne 0) { throw "final ZIP verification failed" }
-$ReleasePrivateKey = $env:SALTPLAYER_RELEASE_PRIVATE_KEY
-if ($ReleasePrivateKey) {
-    if (-not $env:SALTPLAYER_RELEASE_PUBLISHER) { throw "SALTPLAYER_RELEASE_PUBLISHER is required with the release key" }
-    python (Join-Path $Root "packaging/sign_release_manifest.py") $Zip `
-        --version $Version --publisher $env:SALTPLAYER_RELEASE_PUBLISHER `
-        --private-key $ReleasePrivateKey --output "$Zip.release.json"
-    if ($LASTEXITCODE -ne 0) { throw "detached release signing failed" }
+python (Join-Path $Root "packaging/verify_portable.py") $Stage
+if ($LASTEXITCODE -ne 0) { throw "portable folder verification failed" }
+if (-not $NoZip) {
+    python (Join-Path $Root "packaging/verify_portable.py") $Stage --zip $Zip
+    if ($LASTEXITCODE -ne 0) { throw "deterministic ZIP creation failed" }
+    python (Join-Path $Root "packaging/verify_portable.py") $Zip
+    if ($LASTEXITCODE -ne 0) { throw "final ZIP verification failed" }
+    $ReleasePrivateKey = $env:SALTPLAYER_RELEASE_PRIVATE_KEY
+    if ($ReleasePrivateKey) {
+        if (-not $env:SALTPLAYER_RELEASE_PUBLISHER) { throw "SALTPLAYER_RELEASE_PUBLISHER is required with the release key" }
+        python (Join-Path $Root "packaging/sign_release_manifest.py") $Zip `
+            --version $Version --publisher $env:SALTPLAYER_RELEASE_PUBLISHER `
+            --private-key $ReleasePrivateKey --output "$Zip.release.json"
+        if ($LASTEXITCODE -ne 0) { throw "detached release signing failed" }
+    }
+    Write-Host "Portable package: $Zip"
+} else {
+    Write-Host "Portable folder: $Stage"
 }
-Write-Host "Portable package: $Zip"
