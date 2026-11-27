@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,18 @@ user32.CreateDesktopW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.L
 user32.CloseDesktop.argtypes = (wintypes.HANDLE,)
 
 DESKTOP_ALL_ACCESS = 0x000F01FF
+REQUIRED_AUDIT_SHOTS = (
+    "01-home.png", "02-songs-top.png", "02b-songs-az.png", "02c-songs-az-jump.png",
+    "03-songs-mid.png", "04-songs-fling.png", "05-search.png", "06-albums.png",
+    "07-artists.png", "08b-folders.png", "08d-genres.png", "10-home-late.png",
+    "11-settings.png", "12-queue.png",
+)
+
+
+def ui_audit_passed(trace_text: str, shot_names: set[str]) -> bool:
+    return ("audit-done" in trace_text
+            and re.search(r"audit[^\r\n]*error", trace_text, re.IGNORECASE) is None
+            and all(name in shot_names for name in REQUIRED_AUDIT_SHOTS))
 
 
 def crop_png(path: Path) -> None:
@@ -105,6 +118,18 @@ def main() -> int:
     if source and Path(source).is_dir():
         shutil.copytree(source, data, dirs_exist_ok=True)
         print("data copied from", source)
+        if os.environ.get("SALTPLAYER_NATIVE_AUDIT") == "1":
+            scan_env = dict(os.environ, SALTPLAYER_DATA=str(data), PYTHONUTF8="1")
+            scan = subprocess.run(
+                [sys.executable, "-c",
+                 "from sp import db, scanner; import sys; "
+                 "lid=db.add_library(sys.argv[1], 'audit'); "
+                 "scanner.scan_library(lid, include_unsupported=True, force=True)",
+                 str(data)], cwd=str(ROOT.parent), env=scan_env,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+            if scan.returncode != 0:
+                raise RuntimeError("audit library scan failed: " + scan.stderr[-2000:])
+            print("audit library scanned")
 
     ui_audit = os.environ.get("SALTPLAYER_NATIVE_AUDIT") == "1"
     ui_dir = audit / "ui"
@@ -176,8 +201,9 @@ def main() -> int:
             print("---- backend tail ----")
             print("\n".join(lines[-25:]))
         if ui_audit:
-            done = ui_dir.exists() and any(ui_dir.glob("*.png"))
-            return 0 if ready and done else 1
+            trace_text = trace.read_text(encoding="utf-8", errors="replace") if trace.exists() else ""
+            shot_names = {p.name for p in shots}
+            return 0 if ready and ui_audit_passed(trace_text, shot_names) else 1
         return 0 if ready and shot.exists() else 1
     finally:
         if pid:

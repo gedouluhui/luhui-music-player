@@ -808,7 +808,8 @@ public sealed partial class MainWindow : Window
                 if (_azTracks.Count == 0)
                 {
                     var generation = await LoadAzDataAsync();
-                    if (generation is null || generation != _azGeneration || _viewMode != "songs") return;
+                    if (generation is null || generation != _azGeneration || _viewMode != "songs")
+                        throw new InvalidOperationException("A-Z request became stale");
                 }
                 _azMode = true;
                 ShowSongs();

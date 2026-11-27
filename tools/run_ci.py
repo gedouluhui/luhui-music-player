@@ -100,6 +100,8 @@ def main() -> int:
                     ok = run(kind, [sys.executable, "tools/gen_demo.py"], env)
                 if ok:
                     exe = ROOT / "native/SaltPlayer.Native/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/LuHuiMusic.exe"
+                    env["SALTPLAYER_NATIVE_AUDIT"] = "1"
+                    env["SALTPLAYER_AUDIT_DATA"] = str(ROOT / "示例曲库")
                     ok = run(kind, [sys.executable, "native/run_native_hidden.py", str(exe)], env)
             else:
                 print(f"unknown kind: {kind}", flush=True)

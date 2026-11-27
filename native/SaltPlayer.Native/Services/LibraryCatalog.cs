@@ -35,15 +35,7 @@ public sealed class LibraryCatalog
         await _gate.WaitAsync().ConfigureAwait(true);
         try
         {
-            var generation = ++_generation;
-            Items.Clear();
-            Total = 0;
-            NextCursor = null;
-            Truncated = false;
-            Query = query?.Trim() ?? "";
-            Order = string.IsNullOrWhiteSpace(order) ? "default" : order;
-            Descending = descending;
-            await LoadPageAsync(generation, null).ConfigureAwait(true);
+            await ResetAndLoadAsync(query, order, descending).ConfigureAwait(true);
         }
         finally
         {
@@ -70,9 +62,35 @@ public sealed class LibraryCatalog
         catch (HttpRequestException ex) when (ex.Message.Contains("409")
                                                && ex.Message.Contains("cursor_stale"))
         {
-            if (generation == _generation)
-                await LoadFirstPageAsync(Query, Order, Descending).ConfigureAwait(true);
+            await RestartIfCurrentAsync(generation).ConfigureAwait(true);
         }
+    }
+
+    private async Task RestartIfCurrentAsync(int expected)
+    {
+        await _gate.WaitAsync().ConfigureAwait(true);
+        try
+        {
+            if (expected == _generation)
+                await ResetAndLoadAsync(Query, Order, Descending).ConfigureAwait(true);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task ResetAndLoadAsync(string query, string order, bool descending)
+    {
+        var generation = ++_generation;
+        Items.Clear();
+        Total = 0;
+        NextCursor = null;
+        Truncated = false;
+        Query = query?.Trim() ?? "";
+        Order = string.IsNullOrWhiteSpace(order) ? "default" : order;
+        Descending = descending;
+        await LoadPageAsync(generation, null).ConfigureAwait(true);
     }
 
     public Task SearchAsync(string query, string order = "default", bool descending = false) =>
