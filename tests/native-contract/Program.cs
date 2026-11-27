@@ -334,6 +334,17 @@ Test("stale cursor recovery cannot repopulate a released catalog", () =>
         "stale recovery repopulated a view that had been released");
 });
 
+Test("library catalog preserves canonical track identity through a converter", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    api.Handler = (_, _, _) => Task.FromResult(JsonSerializer.Serialize(new { ok = true,
+        items = new[] { new { id = 7, title = "fresh" } }, total = 1, next_cursor = (string?)null }));
+    var canonical = new Track { Id = 7, Title = "canonical" };
+    var catalog = new SaltPlayer.Native.Services.LibraryCatalog(api, _ => canonical);
+    catalog.LoadFirstPageAsync("").GetAwaiter().GetResult();
+    Check(ReferenceEquals(catalog.Items[0], canonical), "catalog bypassed canonical track identity");
+});
+
 Test("library catalog can page an arbitrary smart playlist resource", () =>
 {
     var api = new SaltPlayer.Native.Services.ApiClient();

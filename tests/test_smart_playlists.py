@@ -133,6 +133,12 @@ class TestSmartPlaylists(unittest.TestCase):
             self.assertEqual(db.smart_playlist_count(sid), 11)
             self.assertEqual(queried.call_count, 4)
 
+    def test_smart_playlist_search_is_applied_before_pagination(self):
+        sid = db.create_smart_playlist("searchable", {"field": "year", "op": "gt", "value": 0})
+        result = self.get(f"/api/smart_playlist/{sid}?limit=2&q=Song%2011")
+        self.assertEqual(result["total"], 1)
+        self.assertEqual([row["title"] for row in result["items"]], ["Song 11"])
+
     def test_smart_playlist_api_honors_sort_and_direction(self):
         sid = db.create_smart_playlist("sorted", {"field": "year", "op": "gt", "value": 0})
         result = self.get(f"/api/smart_playlist/{sid}?limit=20&order=title&dir=desc")

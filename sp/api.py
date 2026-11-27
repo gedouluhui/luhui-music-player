@@ -740,10 +740,11 @@ class Handler(BaseHTTPRequestHandler):
                 order = q.get("order") or "default"
                 if order not in _ORDER_MAP:
                     order = "default"
+                search = q.get("q", "").strip()
                 rows = db.smart_playlist_tracks(
                     sid, limit, offset, db.list_cols("t."), order,
-                    q.get("dir", "").lower() == "desc")
-                total = db.smart_playlist_count(sid)
+                    q.get("dir", "").lower() == "desc", search)
+                total = db.smart_playlist_count(sid, search)
                 next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
                                if offset + len(rows) < total else None)
                 result = {"ok": True, "items": rows, "total": total,

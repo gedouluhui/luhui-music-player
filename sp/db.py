@@ -121,7 +121,7 @@ _CONN: Optional[sqlite3.Connection] = None
 # 翻页途中库内容不会变，所以按「筛选条件 + 写版本号」缓存：任何 write/many/script
 # 都会把 _WRITE_GEN 抬起来，缓存随即失效，不会把旧数字端给前端。
 _COUNT_CACHE: Dict[Any, Any] = {}
-_SMART_COUNT_CACHE: Dict[int, tuple[int, int]] = {}
+_SMART_COUNT_CACHE: Dict[tuple[int, str], tuple[int, int]] = {}
 _WRITE_GEN = 0
 _CATALOG_GEN = 0
 _CATALOG_SQL = re.compile(r"\b(?:tracks|playlists|playlist_items|smart_playlists|favorites)\b", re.IGNORECASE)
@@ -968,30 +968,40 @@ def list_smart_playlists() -> List[Dict[str, Any]]:
     return result
 
 
-def _smart_predicate(sid: int) -> tuple[str, List[Any]]:
+def _smart_predicate(sid: int, search: str = "") -> tuple[str, List[Any]]:
     item = get_smart_playlist(sid)
     if item is None:
         raise ValueError("智能歌单不存在")
-    return rules.compile_rule(item["rule"])
+    predicate, args = rules.compile_rule(item["rule"])
+    term = str(search or "").strip()
+    if term:
+        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = "%" + escaped + "%"
+        predicate = (f"({predicate}) AND (t.title LIKE ? ESCAPE '\\' OR t.artist LIKE ? ESCAPE '\\' "
+                     f"OR t.album LIKE ? ESCAPE '\\' OR t.album_artist LIKE ? ESCAPE '\\' "
+                     f"OR t.genre LIKE ? ESCAPE '\\')")
+        args = args + [like] * 5
+    return predicate, args
 
 
-def smart_playlist_count(sid: int) -> int:
+def smart_playlist_count(sid: int, search: str = "") -> int:
     sid = int(sid)
+    key = (sid, str(search or "").strip())
     with _LOCK:
-        hit = _SMART_COUNT_CACHE.get(sid)
+        hit = _SMART_COUNT_CACHE.get(key)
         if hit is not None and hit[0] == _WRITE_GEN:
             return hit[1]
-        predicate, args = _smart_predicate(sid)
+        predicate, args = _smart_predicate(sid, key[1])
         row = query_one(f"SELECT COUNT(*) AS n FROM tracks t WHERE t.missing = 0 AND ({predicate})", args)
         count = int(row["n"]) if row else 0
-        _SMART_COUNT_CACHE[sid] = (_WRITE_GEN, count)
+        _SMART_COUNT_CACHE[key] = (_WRITE_GEN, count)
         return count
 
 
 def smart_playlist_tracks(sid: int, limit: int = 0, offset: int = 0,
                           cols: Optional[str] = None, order: str = "default",
-                          descending: bool = False) -> List[Dict[str, Any]]:
-    predicate, args = _smart_predicate(sid)
+                          descending: bool = False, search: str = "") -> List[Dict[str, Any]]:
+    predicate, args = _smart_predicate(sid, search)
     columns = _SMART_ORDER_MAP.get(order, _SMART_ORDER_MAP["default"])
     direction = " DESC" if descending else ""
     sql_order = ", ".join(f"t.{column}{direction}" for column in columns)

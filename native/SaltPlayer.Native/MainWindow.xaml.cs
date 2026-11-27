@@ -611,7 +611,7 @@ public sealed partial class MainWindow : Window
             _api = new ApiClient();
             _api.Attach(_backend.BaseUrl, _backend.ApiToken);
             AppServices.Api = _api;
-            _catalog = new LibraryCatalog(_api);
+            _catalog = new LibraryCatalog(_api, Unify);
             Trace("backend " + _backend.BaseUrl);
 
             SetBootStatus("正在读取曲库…");
@@ -2268,6 +2268,9 @@ public sealed partial class MainWindow : Window
             case "genres":
                 FilterCategories();
                 break;
+            case "smart_playlist":
+                _ = RefreshSmartCatalogAsync();
+                break;
             case "home":
                 break;
             default:
@@ -3395,7 +3398,10 @@ public sealed partial class MainWindow : Window
     {
         if (_player is null || _view.Count == 0) return;
         if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
-        else if (_viewMode == "smart_playlist") await EnsureSmartCatalogCompleteAsync();
+        else if (_viewMode == "smart_playlist")
+        {
+            if (!await EnsureSmartCatalogCompleteAsync()) return;
+        }
         if (_view.Count == 0) return;
         await _player.PlayFromAsync(_view, 0, _context);
     }
@@ -3404,7 +3410,10 @@ public sealed partial class MainWindow : Window
     {
         if (_player is null || _view.Count == 0) return;
         if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
-        else if (_viewMode == "smart_playlist") await EnsureSmartCatalogCompleteAsync();
+        else if (_viewMode == "smart_playlist")
+        {
+            if (!await EnsureSmartCatalogCompleteAsync()) return;
+        }
         if (_view.Count == 0) return;
         await _player.SetPlayModeAsync("shuffle");
         var shuffled = _view.OrderBy(_ => Random.Shared.Next()).ToList();

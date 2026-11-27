@@ -13,6 +13,7 @@ public sealed class LibraryCatalog
 {
     private const int PageSize = 200;
     private readonly ApiClient _api;
+    private readonly Func<Track, Track>? _unify;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private int _generation;
     private string _resourcePath = "tracks";
@@ -26,9 +27,10 @@ public sealed class LibraryCatalog
     public string Order { get; private set; } = "default";
     public bool Descending { get; private set; }
 
-    public LibraryCatalog(ApiClient api)
+    public LibraryCatalog(ApiClient api, Func<Track, Track>? unify = null)
     {
         _api = api;
+        _unify = unify;
     }
 
     public Task LoadFirstPageAsync(string query, string order = "default", bool descending = false)
@@ -129,7 +131,7 @@ public sealed class LibraryCatalog
                 path += "&cursor=" + Uri.EscapeDataString(cursor);
             var page = await _api.GetAsync<TracksResponse>(path).ConfigureAwait(true);
             if (generation != _generation) return;
-            foreach (var track in page.Items) Items.Add(track);
+            foreach (var track in page.Items) Items.Add(_unify?.Invoke(track) ?? track);
             Total = page.Total;
             NextCursor = page.NextCursor;
             Truncated = page.Truncated;

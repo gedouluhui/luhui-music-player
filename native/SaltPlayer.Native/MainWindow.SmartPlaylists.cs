@@ -116,8 +116,8 @@ public partial class MainWindow
     {
         _viewMode = "smart_playlist";
         _smartPlaylistId = playlist.Id;
-        _smartCatalog ??= new LibraryCatalog(_api!);
-        await RefreshSmartCatalogAsync().ConfigureAwait(true);
+        _smartCatalog ??= new LibraryCatalog(_api!, Unify);
+        if (!await RefreshSmartCatalogAsync().ConfigureAwait(true)) return;
         if (_viewMode != "smart_playlist" || _smartPlaylistId != playlist.Id) return;
         _context = playlist.Name;
         _subPrefix = "智能歌单 · ";
@@ -130,41 +130,65 @@ public partial class MainWindow
         RefreshTracks();
     }
 
-    private string SmartCatalogPath(long id) =>
-        $"smart_playlist/{id}?order={Uri.EscapeDataString(_sortMode)}" +
-        (_sortDesc ? "&dir=desc" : "");
-
-    private async Task RefreshSmartCatalogAsync()
+    private string SmartCatalogPath(long id)
     {
-        if (_smartCatalog is null || _smartPlaylistId <= 0) return;
-        await _smartCatalog.LoadFirstPageUrlAsync(SmartCatalogPath(_smartPlaylistId)).ConfigureAwait(true);
-        if (_viewMode != "smart_playlist" || _smartCatalog.Items.Count == 0 && _smartCatalog.Total > 0) return;
-        _base = _smartCatalog.Items.ToList();
-        foreach (var track in _base) PrepareTrack(track);
-        TrackList.ItemsSource = _smartCatalog.Items;
-        ViewSub.Text = $"{_subPrefix}{_smartCatalog.Total:N0} 首";
-        RefreshTracks();
+        var path = $"smart_playlist/{id}?order={Uri.EscapeDataString(_sortMode)}" +
+                   (_sortDesc ? "&dir=desc" : "");
+        var term = SearchBox.Text.Trim();
+        if (term.Length > 0) path += "&q=" + Uri.EscapeDataString(term);
+        return path;
     }
 
-    private async Task LoadMoreSmartAsync()
+    private async Task<bool> RefreshSmartCatalogAsync()
     {
-        if (_smartCatalog is null || _smartCatalog.IsLoading || string.IsNullOrEmpty(_smartCatalog.NextCursor)) return;
+        if (_smartCatalog is null || _smartPlaylistId <= 0) return false;
+        try
+        {
+            await _smartCatalog.LoadFirstPageUrlAsync(SmartCatalogPath(_smartPlaylistId)).ConfigureAwait(true);
+            if (_viewMode != "smart_playlist") return false;
+            _base = _smartCatalog.Items.ToList();
+            foreach (var track in _base) PrepareTrack(track);
+            TrackList.ItemsSource = _smartCatalog.Items;
+            ViewSub.Text = $"{_subPrefix}{_smartCatalog.Total:N0} 首";
+            RefreshTracks();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ShowToast("智能歌单加载失败：" + ex.Message);
+            return false;
+        }
+    }
+
+    private async Task<bool> LoadMoreSmartAsync()
+    {
+        if (_smartCatalog is null || _smartCatalog.IsLoading || string.IsNullOrEmpty(_smartCatalog.NextCursor)) return false;
         var before = _smartCatalog.Items.Count;
-        await _smartCatalog.LoadNextPageAsync().ConfigureAwait(true);
-        if (_viewMode != "smart_playlist" || _smartCatalog.Items.Count == before) return;
-        var added = _smartCatalog.Items.Skip(before).ToList();
-        foreach (var track in added) PrepareTrack(track);
-        _base.AddRange(added);
-        RefreshTracks();
-        ViewSub.Text = $"{_subPrefix}{_smartCatalog.Total:N0} 首";
+        try
+        {
+            await _smartCatalog.LoadNextPageAsync().ConfigureAwait(true);
+            if (_viewMode != "smart_playlist" || _smartCatalog.Items.Count == before) return false;
+            var added = _smartCatalog.Items.Skip(before).ToList();
+            foreach (var track in added) PrepareTrack(track);
+            _base.AddRange(added);
+            RefreshTracks();
+            ViewSub.Text = $"{_subPrefix}{_smartCatalog.Total:N0} 首";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ShowToast("智能歌单继续加载失败：" + ex.Message);
+            return false;
+        }
     }
 
-    private async Task EnsureSmartCatalogCompleteAsync()
+    private async Task<bool> EnsureSmartCatalogCompleteAsync()
     {
-        if (_smartCatalog is null) return;
-        await RefreshSmartCatalogAsync().ConfigureAwait(true);
+        if (_smartCatalog is null) return false;
+        if (!await RefreshSmartCatalogAsync().ConfigureAwait(true)) return false;
         while (!string.IsNullOrEmpty(_smartCatalog.NextCursor))
-            await LoadMoreSmartAsync().ConfigureAwait(true);
+            if (!await LoadMoreSmartAsync().ConfigureAwait(true)) return false;
+        return true;
     }
 
     private async Task<SmartPlaylistInfo?> EditSmartRuleAsync(SmartPlaylistInfo? existing)
