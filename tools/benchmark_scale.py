@@ -98,11 +98,31 @@ def _timed_queries(db, repetitions: int):
     return default_ms, filtered_ms
 
 
+def _timed_rule_queries(db, sid: int, repetitions: int):
+    count_ms = []
+    page_ms = []
+    for index in range(repetitions):
+        offset = (index * 211) % 50000
+        started = time.perf_counter()
+        db.smart_playlist_count(sid)
+        count_ms.append((time.perf_counter() - started) * 1000.0)
+        started = time.perf_counter()
+        db.smart_playlist_tracks(sid, 200, offset, db.list_cols("t."))
+        page_ms.append((time.perf_counter() - started) * 1000.0)
+    return count_ms, page_ms
+
+
 def run_benchmark(count: int, repetitions: int) -> dict:
     with tempfile.TemporaryDirectory(prefix="salt-benchmark-run-") as folder:
         fixture = build_fixture(Path(folder), count)
         from sp import db
         default_ms, filtered_ms = _timed_queries(db, repetitions)
+        sid = db.create_smart_playlist("benchmark", {"op": "and", "rules": [
+            {"field": "artist", "op": "eq", "value": "Artist 001"},
+            {"field": "year", "op": "gte", "value": 2000},
+        ]})
+        rule_count = db.smart_playlist_count(sid)
+        rule_count_ms, rule_page_ms = _timed_rule_queries(db, sid, repetitions)
         result = {
             "tracks": fixture["tracks"],
             "build_seconds": fixture["build_seconds"],
@@ -112,6 +132,10 @@ def run_benchmark(count: int, repetitions: int) -> dict:
             "query_p95_ms": round(percentile(default_ms, 0.95), 6),
             "filtered_p50_ms": round(percentile(filtered_ms, 0.50), 6),
             "filtered_p95_ms": round(percentile(filtered_ms, 0.95), 6),
+            "rule_count": rule_count,
+            "rule_query_p50_ms": round(percentile(rule_page_ms, 0.50), 6),
+            "rule_query_p95_ms": round(percentile(rule_page_ms, 0.95), 6),
+            "rule_count_p95_ms": round(percentile(rule_count_ms, 0.95), 6),
             "environment": {
                 "python": platform.python_version(),
                 "platform": platform.platform(),
@@ -139,7 +163,8 @@ def main() -> int:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(text, encoding="utf-8", newline="\n")
     print(text, end="")
-    worst = max(result["query_p95_ms"], result["filtered_p95_ms"])
+    worst = max(result["query_p95_ms"], result["filtered_p95_ms"],
+                result["rule_query_p95_ms"], result["rule_count_p95_ms"])
     return 0 if worst <= args.max_p95_ms else 1
 
 

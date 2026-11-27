@@ -27,6 +27,7 @@ no scraping, no accounts, no DRM.
 - **DSP**: 10-band EQ, ReplayGain, loudness normalisation, balance, fade-in, 0.5–2× speed.
 - **Gapless and crossfade**: native next-track prefetch and 0–20 second equal-power transitions.
 - **Library**: incremental scan, album/artist/folder/genre, A–Z jump, search, favourites, playlists, queue.
+- **Smart playlists**: live rule-based queries with text, numeric and favourite conditions, previews, and no arbitrary SQL.
 - **Lyrics**: embedded, sidecar `.lrc`, manual attach; `[offset:]`, multiple timestamps per line, bilingual
   second line; lyrics page, rolling lyrics in the bar, fullscreen lyrics, always-on-top desktop lyrics.
 - **Details**: resume where you left off, tray + media keys, SMTC, colour from cover art, dark/light theme,

@@ -1153,6 +1153,37 @@ public sealed partial class MainWindow : Window
                 Trace($"audit playlists id={pid} remain={plTracks.Items.Count}/{plTracks.Total} " +
                       $"export={plExport.Ok}/{plExport.Count} missing={plExport.Missing} path=\"{plExport.Path}\"");
 
+                var smartName = "审计智能歌单" + DateTime.Now.Second.ToString("00");
+                var smartId = 0L;
+                try
+                {
+                    var smartCreated = await _api!.PostAsync<SmartPlaylistsResponse>("smart_playlists", new
+                    {
+                        name = smartName,
+                        rule = new { op = "and", rules = new object[] {
+                            new { field = "artist", op = "contains", value = "" },
+                            new { field = "year", op = "gte", value = 0 },
+                        }},
+                    });
+                    smartId = smartCreated.Items.FirstOrDefault(item => item.Name == smartName)?.Id ?? 0;
+                    await RefreshSmartPlaylistsAsync();
+                    var smart = _smartPlaylists.FirstOrDefault(item => item.Id == smartId);
+                    if (smart is null) throw new InvalidOperationException("smart playlist did not appear in the rail");
+                    await ShowSmartPlaylistAsync(smart);
+                    await Task.Delay(500);
+                    await ShotAsync("18-smart-playlist.png");
+                    Trace($"audit smart-playlist id={smartId} matches={smart.TrackCount} rendered={_view.Count}");
+                }
+                finally
+                {
+                    if (smartId > 0)
+                    {
+                        await _api!.PostAsync("smart_playlists/delete", new { id = smartId });
+                        await RefreshSmartPlaylistsAsync();
+                    }
+                    if (_viewMode == "smart_playlist") await GoToAsync("songs");
+                }
+
                 var lyrTrack = _view.Count > 0
                     ? (_view.FirstOrDefault(t => t.Id != _player?.Current?.Id) ?? _view[0])
                     : null;

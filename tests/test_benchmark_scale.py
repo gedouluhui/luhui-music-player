@@ -51,6 +51,14 @@ class TestBenchmarkScale(unittest.TestCase):
                 db._CONN.close()
                 db._CONN = None
 
+    def test_benchmark_includes_smart_rule_query_metrics(self):
+        result = MODULE.run_benchmark(1000, 2)
+        self.assertEqual(result["tracks"], 1000)
+        self.assertGreater(result["rule_count"], 0)
+        self.assertIn("rule_query_p50_ms", result)
+        self.assertIn("rule_query_p95_ms", result)
+        self.assertNotIn("db_path", result)
+
     def test_build_fixture_resets_existing_connection(self):
         from sp import db
         with tempfile.TemporaryDirectory(prefix="salt-benchmark-reset-") as folder:

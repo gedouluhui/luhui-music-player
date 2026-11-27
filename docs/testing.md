@@ -7,14 +7,14 @@ python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs,upda
 ```
 
 - `static`：Python 编译检查。
-- `unit`：全部 unittest，包括协议、事务、扫描、分页、ReplayGain、备份、诊断、安全与 Node.js Web 游标契约。
+- `unit`：全部 unittest，包括协议、事务、扫描、分页、ReplayGain、备份、诊断、安全、智能歌单规则/迁移/API 与 Node.js Web 游标契约。
 - `contracts`：把生产 C# 模型与 PlayerService 复制到独立测试项目执行，不启动 WinUI。
 - `audio`：`tools/test_audioplay.py`，离线 PCM、fake stream、变异对照，不开真实设备。
 - `lyrics`：示例 LRC 解析。
 - `sbom`：运行时依赖与许可证清单。
 - `docs`：文档非空、无旧 Runtime/占位符、版本一致且关键主题齐全。
 - `update`：更新清单、发布者指纹、分离 RSA 签名、进程外作业、原子替换与失败回滚。
-- `performance`：1200 首夹具上的分页、排序、收藏过滤与长队列恢复。
+- `performance`：10 万首真实 SQLite 夹具上的默认/筛选/智能歌单查询，p95 硬门 500ms；1200 首功能夹具仍覆盖分页、排序、收藏过滤与长队列恢复。
 - `a11y`：主要控件读屏名称、系统焦点视觉与高对比配色契约。
 - `ui`：.NET 10 Release 构建、生成示例曲库、私有桌面启动与截图，不抢用户前台。
 

@@ -38,7 +38,7 @@ REQUIRED_AUDIT_SHOTS = (
     "01-home.png", "02-songs-top.png", "02b-songs-az.png", "02c-songs-az-jump.png",
     "03-songs-mid.png", "04-songs-fling.png", "05-search.png", "06-albums.png",
     "07-artists.png", "08b-folders.png", "08d-genres.png", "10-home-late.png",
-    "11-settings.png", "12-queue.png",
+    "11-settings.png", "12-queue.png", "18-smart-playlist.png",
 )
 
 
