@@ -121,6 +121,7 @@ _CONN: Optional[sqlite3.Connection] = None
 # 翻页途中库内容不会变，所以按「筛选条件 + 写版本号」缓存：任何 write/many/script
 # 都会把 _WRITE_GEN 抬起来，缓存随即失效，不会把旧数字端给前端。
 _COUNT_CACHE: Dict[Any, Any] = {}
+_SMART_COUNT_CACHE: Dict[int, tuple[int, int]] = {}
 _WRITE_GEN = 0
 _CATALOG_GEN = 0
 _CATALOG_SQL = re.compile(r"\b(?:tracks|playlists|playlist_items|smart_playlists|favorites)\b", re.IGNORECASE)
@@ -130,32 +131,37 @@ def conn() -> sqlite3.Connection:
     global _CONN
     with _LOCK:
         if _CONN is None:
-            _CONN = sqlite3.connect(str(db_path()), check_same_thread=False, timeout=30.0)
-            _CONN.row_factory = sqlite3.Row
-            _CONN.execute("PRAGMA journal_mode=WAL")
-            _CONN.execute("PRAGMA synchronous=NORMAL")
-            _CONN.execute("PRAGMA foreign_keys=ON")
-            _CONN.executescript(SCHEMA)
-            version = int(_CONN.execute("PRAGMA user_version").fetchone()[0])
-            if version < SCHEMA_VERSION:
-                if version >= 1:
+            c = sqlite3.connect(str(db_path()), check_same_thread=False, timeout=30.0)
+            try:
+                c.row_factory = sqlite3.Row
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("PRAGMA synchronous=NORMAL")
+                c.execute("PRAGMA foreign_keys=ON")
+                version = int(c.execute("PRAGMA user_version").fetchone()[0])
+                if version < SCHEMA_VERSION and version >= 1:
                     backup_dir = Path(db_path()).parent / "backups"
                     backup_dir.mkdir(parents=True, exist_ok=True)
                     backup_path = backup_dir / f"pre-v{SCHEMA_VERSION}-{time.time_ns()}.sqlite3"
                     destination = sqlite3.connect(str(backup_path))
                     try:
-                        _CONN.backup(destination)
+                        c.backup(destination)
                         destination.commit()
                     finally:
                         destination.close()
-                _CONN.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            _CONN.commit()
-            _seed()
+                c.executescript(SCHEMA)
+                _seed(c)
+                if version < SCHEMA_VERSION:
+                    c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                c.commit()
+            except BaseException:
+                c.close()
+                raise
+            _CONN = c
         return _CONN
 
 
-def _seed() -> None:
-    c = _CONN
+def _seed(c: Optional[sqlite3.Connection] = None) -> None:
+    c = c or _CONN
     ensure_columns(c)
     # 老库里那条自动造的「我喜欢的音乐」歌单：还是空的就顺手删掉（它跟侧栏的 ♥ 视图重名，
     # 是历史遗留而不是用户建的东西）。一旦用户往里加过歌就不碰 —— 那时它是用户的数据了，
@@ -859,6 +865,20 @@ def playlist_count(pid: int) -> int:
 
 # ---------------------------------------------------------------- smart playlists
 
+_SMART_ORDER_MAP = {
+    "default": ("artist", "album", "disc_no", "track_no", "id"),
+    "title": ("title", "id"),
+    "artist": ("artist", "album", "id"),
+    "album": ("album", "disc_no", "track_no", "id"),
+    "added": ("added_at", "id"),
+    "played": ("mtime", "id"),
+    "duration": ("duration", "id"),
+    "year": ("year", "album", "id"),
+    "size": ("size", "id"),
+    "bitrate": ("bitrate", "id"),
+}
+
+
 def _smart_name_conflict(c: sqlite3.Connection, name: str, exclude_id: Optional[int] = None) -> bool:
     if c.execute("SELECT id FROM playlists WHERE name = ?", (name,)).fetchone():
         return True
@@ -956,17 +976,28 @@ def _smart_predicate(sid: int) -> tuple[str, List[Any]]:
 
 
 def smart_playlist_count(sid: int) -> int:
-    predicate, args = _smart_predicate(sid)
-    row = query_one(f"SELECT COUNT(*) AS n FROM tracks t WHERE t.missing = 0 AND ({predicate})", args)
-    return int(row["n"]) if row else 0
+    sid = int(sid)
+    with _LOCK:
+        hit = _SMART_COUNT_CACHE.get(sid)
+        if hit is not None and hit[0] == _WRITE_GEN:
+            return hit[1]
+        predicate, args = _smart_predicate(sid)
+        row = query_one(f"SELECT COUNT(*) AS n FROM tracks t WHERE t.missing = 0 AND ({predicate})", args)
+        count = int(row["n"]) if row else 0
+        _SMART_COUNT_CACHE[sid] = (_WRITE_GEN, count)
+        return count
 
 
 def smart_playlist_tracks(sid: int, limit: int = 0, offset: int = 0,
-                          cols: Optional[str] = None) -> List[Dict[str, Any]]:
+                          cols: Optional[str] = None, order: str = "default",
+                          descending: bool = False) -> List[Dict[str, Any]]:
     predicate, args = _smart_predicate(sid)
+    columns = _SMART_ORDER_MAP.get(order, _SMART_ORDER_MAP["default"])
+    direction = " DESC" if descending else ""
+    sql_order = ", ".join(f"t.{column}{direction}" for column in columns)
     sql = (f"SELECT {cols or list_cols('t.')} FROM tracks t "
            f"WHERE t.missing = 0 AND ({predicate}) "
-           "ORDER BY t.artist, t.album, t.disc_no, t.track_no, t.id")
+           f"ORDER BY {sql_order}")
     if limit:
         sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
     rows = query(sql, args)

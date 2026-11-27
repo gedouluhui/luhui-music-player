@@ -91,7 +91,8 @@ def main() -> int:
                 report = Path(folder) / "benchmark.json"
                 ok = run(kind, [sys.executable, "tools/benchmark_scale.py",
                                 "--tracks", "100000", "--repetitions", "10",
-                                "--json", str(report), "--max-p95-ms", "500"], env)
+                                "--json", str(report), "--max-p95-ms", "500",
+                                "--max-rail-ms", "2000", "--max-navigation-ms", "3000"], env)
             elif kind == "a11y":
                 ok = run(kind, [sys.executable, "-m", "unittest",
                                 "tests.test_accessibility_contract", "tests.test_theme_contrast", "-v"], env)

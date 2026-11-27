@@ -38,8 +38,8 @@ class TestSmartPlaylists(unittest.TestCase):
             tempfile.TemporaryDirectory(prefix="salt-smart-test-")))
         self.stack.enter_context(mock.patch.dict(os.environ, isolated_env(self.root)))
         for name, value in (("_CONN", None), ("_LOCK", threading.RLock()),
-                            ("_COUNT_CACHE", {}), ("_WRITE_GEN", 0),
-                            ("_CATALOG_GEN", 0)):
+                            ("_COUNT_CACHE", {}), ("_SMART_COUNT_CACHE", {}),
+                            ("_WRITE_GEN", 0), ("_CATALOG_GEN", 0)):
             self.stack.enter_context(mock.patch.object(db, name, value))
         db.conn()
         lid = db.add_library(r"C:\smart-fixture", "smart fixture")
@@ -123,12 +123,42 @@ class TestSmartPlaylists(unittest.TestCase):
         self.assertEqual(caught.exception.code, 400)
         self.assertIn("error", json.loads(caught.exception.read()))
 
+    def test_smart_playlist_count_is_cached_until_catalog_write(self):
+        sid = db.create_smart_playlist("cached", {"field": "year", "op": "gt", "value": 0})
+        with mock.patch.object(db, "query_one", wraps=db.query_one) as queried:
+            self.assertEqual(db.smart_playlist_count(sid), 12)
+            self.assertEqual(db.smart_playlist_count(sid), 12)
+            self.assertEqual(queried.call_count, 2)
+            db.write("UPDATE tracks SET missing = 1 WHERE id = (SELECT MIN(id) FROM tracks)")
+            self.assertEqual(db.smart_playlist_count(sid), 11)
+            self.assertEqual(queried.call_count, 4)
+
+    def test_smart_playlist_api_honors_sort_and_direction(self):
+        sid = db.create_smart_playlist("sorted", {"field": "year", "op": "gt", "value": 0})
+        result = self.get(f"/api/smart_playlist/{sid}?limit=20&order=title&dir=desc")
+        titles = [row["title"] for row in result["items"]]
+        self.assertEqual(titles, sorted(titles, key=str.casefold, reverse=True))
+
     def test_rule_save_invalidates_existing_cursor(self):
         sid = db.create_smart_playlist("old", {"field": "year", "op": "gt", "value": 0})
         first = self.get(f"/api/smart_playlist/{sid}?limit=2")
         cursor = urllib.parse.quote(first["next_cursor"], safe="")
         db.update_smart_playlist(sid, "new", {"field": "year", "op": "lt", "value": 0})
         status, payload = self.get_status(f"/api/smart_playlist/{sid}?limit=2&cursor={cursor}")
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"], "cursor_stale")
+
+    def test_cursor_is_bound_to_smart_playlist_and_endpoint(self):
+        first_id = db.create_smart_playlist("A", {"field": "artist", "op": "eq", "value": "A"})
+        second_id = db.create_smart_playlist("B", {"field": "artist", "op": "eq", "value": "B"})
+        first = self.get(f"/api/smart_playlist/{first_id}?limit=2")
+        cursor = urllib.parse.quote(first["next_cursor"], safe="")
+        status, payload = self.get_status(f"/api/smart_playlist/{second_id}?limit=2&cursor={cursor}")
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"], "cursor_stale")
+        regular_id = db.create_playlist("regular")
+        db.add_to_playlist(regular_id, [int(r["id"]) for r in db.query("SELECT id FROM tracks LIMIT 3")])
+        status, payload = self.get_status(f"/api/playlist/{regular_id}?limit=2&cursor={cursor}")
         self.assertEqual(status, 409)
         self.assertEqual(payload["error"], "cursor_stale")
 
@@ -162,8 +192,8 @@ class TestSmartMigration(unittest.TestCase):
             tempfile.TemporaryDirectory(prefix="salt-smart-migration-")))
         self.stack.enter_context(mock.patch.dict(os.environ, isolated_env(self.root)))
         for name, value in (("_CONN", None), ("_LOCK", threading.RLock()),
-                            ("_COUNT_CACHE", {}), ("_WRITE_GEN", 0),
-                            ("_CATALOG_GEN", 0)):
+                            ("_COUNT_CACHE", {}), ("_SMART_COUNT_CACHE", {}),
+                            ("_WRITE_GEN", 0), ("_CATALOG_GEN", 0)):
             self.stack.enter_context(mock.patch.object(db, name, value))
         self.addCleanup(self._close_db)
 
@@ -210,6 +240,7 @@ class TestSmartMigration(unittest.TestCase):
         with mock.patch.object(db.sqlite3, "connect", side_effect=fail_backup):
             with self.assertRaisesRegex(OSError, "injected backup failure"):
                 db.conn()
+        self.assertIsNone(db._CONN, "failed migration retained a poisoned connection")
         self._close_db()
         connection = sqlite3.connect(str(db.db_path()))
         try:
@@ -218,6 +249,28 @@ class TestSmartMigration(unittest.TestCase):
                 "SELECT id FROM playlists WHERE name='legacy'").fetchone())
         finally:
             connection.close()
+
+    def test_retry_after_failed_backup_completes_migration(self):
+        self._make_v1()
+        real_connect = sqlite3.connect
+        attempts = 0
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal attempts
+            if "pre-v2-" in str(path):
+                attempts += 1
+                if attempts == 1:
+                    raise OSError("injected first backup failure")
+            return real_connect(path, *args, **kwargs)
+
+        with mock.patch.object(db.sqlite3, "connect", side_effect=fail_once):
+            with self.assertRaisesRegex(OSError, "injected first backup failure"):
+                db.conn()
+            self.assertIsNone(db._CONN)
+            connection = db.conn()
+        self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertIsNotNone(connection.execute(
+            "SELECT id FROM playlists WHERE name='legacy'").fetchone())
 
 
 if __name__ == "__main__":

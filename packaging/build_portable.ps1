@@ -17,7 +17,6 @@ $PythonExe = Join-Path $PythonDir "python.exe"
 
 if (-not (Test-Path $PythonExe)) { throw "PythonDir must contain python.exe" }
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
-if (Test-Path $Zip) { Remove-Item $Zip -Force }
 New-Item -ItemType Directory -Path $Stage -Force | Out-Null
 
 & $Dotnet publish (Join-Path $Root "native/SaltPlayer.Native/SaltPlayer.Native.csproj") `
@@ -57,6 +56,7 @@ if ($LASTEXITCODE -ne 0) { throw "manifest creation failed" }
 python (Join-Path $Root "packaging/verify_portable.py") $Stage
 if ($LASTEXITCODE -ne 0) { throw "portable folder verification failed" }
 if (-not $NoZip) {
+    if (Test-Path $Zip) { Remove-Item $Zip -Force }
     python (Join-Path $Root "packaging/verify_portable.py") $Stage --zip $Zip
     if ($LASTEXITCODE -ne 0) { throw "deterministic ZIP creation failed" }
     python (Join-Path $Root "packaging/verify_portable.py") $Zip

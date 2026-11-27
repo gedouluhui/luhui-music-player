@@ -288,8 +288,9 @@ TRACK_PAGE_DEFAULT = 200
 TRACK_PAGE_CAP = 1000
 
 
-def _track_cursor_fingerprint(q: Dict[str, Any]) -> str:
-    payload = {k: v for k, v in q.items() if k not in ("limit", "offset", "cursor")}
+def _track_cursor_fingerprint(q: Dict[str, Any], resource: str = "") -> str:
+    payload = {"resource": resource,
+               "query": {k: v for k, v in q.items() if k not in ("limit", "offset", "cursor")}}
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -308,13 +309,13 @@ def _track_cursor(offset: int, fingerprint: str, generation: int, seed: int) -> 
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _track_page(q: Dict[str, Any]) -> Tuple[int, int, bool, str, int, int]:
+def _track_page(q: Dict[str, Any], resource: str = "") -> Tuple[int, int, bool, str, int, int]:
     try:
         requested = int(q.get("limit") or TRACK_PAGE_DEFAULT)
     except (TypeError, ValueError):
         requested = TRACK_PAGE_DEFAULT
     limit = max(1, min(requested, TRACK_PAGE_CAP))
-    fingerprint = _track_cursor_fingerprint(q)
+    fingerprint = _track_cursor_fingerprint(q, resource)
     generation = db.catalog_gen()
     seed = secrets.randbits(31) if q.get("order") == "random" else 0
     try:
@@ -735,8 +736,13 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/smart_playlist/"):
             sid = int(re.findall(r"\d+", path)[-1])
             with db.read_snapshot():
-                limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
-                rows = db.smart_playlist_tracks(sid, limit, offset, db.list_cols("t."))
+                limit, offset, truncated, fingerprint, generation, seed = _track_page(q, f"smart_playlist:{sid}")
+                order = q.get("order") or "default"
+                if order not in _ORDER_MAP:
+                    order = "default"
+                rows = db.smart_playlist_tracks(
+                    sid, limit, offset, db.list_cols("t."), order,
+                    q.get("dir", "").lower() == "desc")
                 total = db.smart_playlist_count(sid)
                 next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
                                if offset + len(rows) < total else None)
@@ -745,7 +751,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(result)
         if path == "/api/favorites":
             with db.read_snapshot():
-                limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+                limit, offset, truncated, fingerprint, generation, seed = _track_page(q, "favorites")
                 rows = db.favorite_rows(limit, offset, db.list_cols())
                 total = db.favorite_count()
                 next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
@@ -761,7 +767,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/playlist/"):
             pid = int(re.findall(r"\d+", path)[-1])
             with db.read_snapshot():
-                limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+                limit, offset, truncated, fingerprint, generation, seed = _track_page(q, f"playlist:{pid}")
                 rows = db.playlist_tracks(pid, limit, offset, db.list_cols("t."))
                 total = db.playlist_count(pid)
                 next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
@@ -1093,7 +1099,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._tracks_az(q, w, v)
         order = q.get("order") or "default"
         full = _truthy(q.get("full"))
-        limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+        limit, offset, truncated, fingerprint, generation, seed = _track_page(q, "tracks")
         if order == "random":
             # 种子随游标传递；同一轮翻页的随机序列必须可重复。
             sql_order = f"((id * 2654435761 + {seed}) % 1000000007), id"
@@ -1130,7 +1136,7 @@ class Handler(BaseHTTPRequestHandler):
         if letter:
             blk = next((b for b in m["blocks"] if b["letter"] == letter), None)
             ids = ids[blk["offset"]:blk["offset"] + blk["count"]] if blk else []
-        limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+        limit, offset, truncated, fingerprint, generation, seed = _track_page(q, "tracks:az")
         page = ids[offset:offset + limit]
         cols = db.TRACK_COLUMNS if _truthy(q.get("full")) else db.list_cols()
         rows = db.tracks_by_ids(page, cols)

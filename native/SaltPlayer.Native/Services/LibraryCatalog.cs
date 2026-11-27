@@ -15,6 +15,7 @@ public sealed class LibraryCatalog
     private readonly ApiClient _api;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private int _generation;
+    private string _resourcePath = "tracks";
 
     public ObservableCollection<Track> Items { get; } = new();
     public int Total { get; private set; }
@@ -30,12 +31,22 @@ public sealed class LibraryCatalog
         _api = api;
     }
 
-    public async Task LoadFirstPageAsync(string query, string order = "default", bool descending = false)
+    public Task LoadFirstPageAsync(string query, string order = "default", bool descending = false)
     {
+        var path = $"tracks?order={Uri.EscapeDataString(order)}";
+        if (descending) path += "&dir=desc";
+        if (!string.IsNullOrWhiteSpace(query)) path += "&q=" + Uri.EscapeDataString(query);
+        return LoadFirstPageUrlAsync(path);
+    }
+
+    public async Task LoadFirstPageUrlAsync(string resourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(resourcePath) || resourcePath.Contains(".."))
+            throw new ArgumentException("invalid catalog resource", nameof(resourcePath));
         await _gate.WaitAsync().ConfigureAwait(true);
         try
         {
-            await ResetAndLoadAsync(query, order, descending).ConfigureAwait(true);
+            await ResetAndLoadAsync(resourcePath).ConfigureAwait(true);
         }
         finally
         {
@@ -72,7 +83,7 @@ public sealed class LibraryCatalog
         try
         {
             if (expected == _generation)
-                await ResetAndLoadAsync(Query, Order, Descending).ConfigureAwait(true);
+                await ResetAndLoadAsync(_resourcePath).ConfigureAwait(true);
         }
         finally
         {
@@ -80,16 +91,14 @@ public sealed class LibraryCatalog
         }
     }
 
-    private async Task ResetAndLoadAsync(string query, string order, bool descending)
+    private async Task ResetAndLoadAsync(string resourcePath)
     {
         var generation = ++_generation;
         Items.Clear();
         Total = 0;
         NextCursor = null;
         Truncated = false;
-        Query = query?.Trim() ?? "";
-        Order = string.IsNullOrWhiteSpace(order) ? "default" : order;
-        Descending = descending;
+        _resourcePath = resourcePath;
         await LoadPageAsync(generation, null).ConfigureAwait(true);
     }
 
@@ -114,10 +123,8 @@ public sealed class LibraryCatalog
         IsLoading = true;
         try
         {
-            var path = $"tracks?limit={PageSize}&order={Uri.EscapeDataString(Order)}";
-            if (Descending) path += "&dir=desc";
-            if (!string.IsNullOrEmpty(Query))
-                path += "&q=" + Uri.EscapeDataString(Query);
+            var separator = _resourcePath.Contains('?') ? "&" : "?";
+            var path = $"{_resourcePath}{separator}limit={PageSize}";
             if (!string.IsNullOrEmpty(cursor))
                 path += "&cursor=" + Uri.EscapeDataString(cursor);
             var page = await _api.GetAsync<TracksResponse>(path).ConfigureAwait(true);

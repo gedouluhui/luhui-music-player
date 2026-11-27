@@ -14,7 +14,7 @@ python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs,upda
 - `sbom`：运行时依赖与许可证清单。
 - `docs`：文档非空、无旧 Runtime/占位符、版本一致且关键主题齐全。
 - `update`：更新清单、发布者指纹、分离 RSA 签名、进程外作业、原子替换与失败回滚。
-- `performance`：10 万首真实 SQLite 夹具上的默认/筛选/智能歌单查询，p95 硬门 500ms；1200 首功能夹具仍覆盖分页、排序、收藏过滤与长队列恢复。
+- `performance`：10 万首真实 SQLite 夹具上的默认/筛选/智能歌单查询，p95 硬门 500ms；另测 20 条规则栏冷加载（硬门 2s）与宽规则连续 20 页导航（硬门 3s）。1200 首功能夹具仍覆盖分页、排序、收藏过滤与长队列恢复。
 - `a11y`：主要控件读屏名称、系统焦点视觉与高对比配色契约。
 - `ui`：.NET 10 Release 构建、生成示例曲库、私有桌面启动与截图，不抢用户前台。
 

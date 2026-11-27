@@ -246,7 +246,8 @@
                                     <DataTemplate x:DataType="models:SmartPlaylistInfo">
                                         <Button Style="{StaticResource NavPlaylistButtonStyle}"
                                                 Click="SmartPlaylistNav_Click"
-                                                RightTapped="SmartPlaylistNav_RightTapped">
+                                                RightTapped="SmartPlaylistNav_RightTapped"
+                                                ContextRequested="SmartPlaylistNav_ContextRequested">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="Auto" />

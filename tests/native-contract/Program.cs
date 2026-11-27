@@ -51,6 +51,18 @@ Test("smart playlist JSON preserves nested rule", () =>
     Check(item!.Id == 1 && item.Name == "favorites" && item.TrackCount == 2
         && item.Rule!.Value.ValueKind == JsonValueKind.Object, "smart playlist rule was lost");
 });
+Test("advanced smart rules are not silently rewritten by the graphical editor", () =>
+{
+    Check(SaltPlayer.Native.Models.SmartRuleEditing.IsEditable(
+        JsonSerializer.SerializeToElement(new { field = "artist", op = "contains", value = "A" })),
+        "supported leaf rule was rejected");
+    Check(!SaltPlayer.Native.Models.SmartRuleEditing.IsEditable(
+        JsonSerializer.SerializeToElement(new { op = "not", rule = new { field = "year", op = "gt", value = 2000 } })),
+        "NOT rule was exposed to a leaf-only editor");
+    Check(!SaltPlayer.Native.Models.SmartRuleEditing.IsEditable(
+        JsonSerializer.SerializeToElement(new { field = "genre", op = "in", value = new[] { "Rock", "Jazz" } })),
+        "IN rule could be rewritten as equality");
+});
 
 object Decision(NativeState state)
 {
@@ -320,6 +332,18 @@ Test("stale cursor recovery cannot repopulate a released catalog", () =>
     catalog.LoadNextPageAsync().GetAwaiter().GetResult();
     Check(catalog.Items.Count == 0 && catalog.NextCursor is null,
         "stale recovery repopulated a view that had been released");
+});
+
+Test("library catalog can page an arbitrary smart playlist resource", () =>
+{
+    var api = new SaltPlayer.Native.Services.ApiClient();
+    api.Handler = (_, path, _) => Task.FromResult(JsonSerializer.Serialize(new { ok = true,
+        items = new[] { new { id = 1, title = "Smart" } }, total = 1, next_cursor = (string?)null }));
+    var catalog = new SaltPlayer.Native.Services.LibraryCatalog(api);
+    catalog.LoadFirstPageUrlAsync("smart_playlist/7?order=title&dir=desc").GetAwaiter().GetResult();
+    Check(api.Calls[0].Path.Contains("smart_playlist/7?order=title&dir=desc&limit=200"),
+        "smart playlist resource or sort was lost");
+    Check(catalog.Items.Count == 1 && catalog.Total == 1, "smart playlist page did not load");
 });
 
 Test("library catalog loads cursor pages without materializing the full library", () =>

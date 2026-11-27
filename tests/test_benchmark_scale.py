@@ -57,6 +57,8 @@ class TestBenchmarkScale(unittest.TestCase):
         self.assertGreater(result["rule_count"], 0)
         self.assertIn("rule_query_p50_ms", result)
         self.assertIn("rule_query_p95_ms", result)
+        self.assertIn("rail_cold_ms", result)
+        self.assertIn("broad_navigation_ms", result)
         self.assertNotIn("db_path", result)
 
     def test_build_fixture_resets_existing_connection(self):

@@ -39,6 +39,13 @@ class TestAccessibilityContract(unittest.TestCase):
         self.assertIn("generation is null || generation != _azGeneration", code)
         self.assertIn("if (await LoadAzLetterAsync(letter)) ShowAzBubble", code)
 
+    def test_smart_playlist_actions_are_keyboard_reachable(self):
+        xaml = XAML.read_text(encoding="utf-8")
+        code = (XAML.parent / "MainWindow.SmartPlaylists.cs").read_text(encoding="utf-8")
+        self.assertIn("ContextRequested=\"SmartPlaylistNav_ContextRequested\"", xaml)
+        self.assertIn("SmartPlaylistNav_ContextRequested", code)
+        self.assertIn("OpenSmartPlaylistMenu", code)
+
     def test_custom_controls_restore_system_focus_visuals(self):
         app = (XAML.parent / "App.xaml").read_text(encoding="utf-8")
         self.assertGreaterEqual(app.count('Property="UseSystemFocusVisuals" Value="True"'), 3)

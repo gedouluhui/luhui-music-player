@@ -101,6 +101,11 @@ class TestPortable(unittest.TestCase):
             self.assertEqual(first.read_bytes(), second.read_bytes())
             self.assertTrue(MODULE.verify_zip(first)["ok"])
 
+    def test_no_zip_mode_does_not_delete_existing_archive(self):
+        script = (ROOT / "packaging" / "build_portable.ps1").read_text(encoding="utf-8")
+        self.assertRegex(script, r"if \(-not \$NoZip\) \{[\s\S]*?if \(Test-Path \$Zip\)")
+        self.assertNotRegex(script, r"if \(Test-Path \$Stage\)[^\n]*\n(?:[^\n]*\n){0,2}if \(Test-Path \$Zip\)")
+
     def test_zip_path_traversal_and_duplicate_entries_are_rejected(self):
         with tempfile.TemporaryDirectory(prefix="salt-portable-traversal-") as folder:
             package = Path(folder) / "bad.zip"

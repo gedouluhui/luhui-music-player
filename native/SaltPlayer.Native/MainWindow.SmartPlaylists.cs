@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using SaltPlayer.Native.Models;
+using SaltPlayer.Native.Services;
 using Windows.Foundation;
 
 namespace SaltPlayer.Native;
@@ -13,6 +14,7 @@ namespace SaltPlayer.Native;
 public partial class MainWindow
 {
     private readonly List<SmartPlaylistInfo> _smartPlaylists = new();
+    private LibraryCatalog? _smartCatalog;
     private long _smartPlaylistId;
     private SmartPlaylistInfo? _menuSmartPlaylist;
 
@@ -53,6 +55,19 @@ public partial class MainWindow
     {
         if (sender is not FrameworkElement { DataContext: SmartPlaylistInfo playlist }) return;
         e.Handled = true;
+        OpenSmartPlaylistMenu(playlist, (FrameworkElement)sender,
+            e.GetPosition((UIElement)sender));
+    }
+
+    private void SmartPlaylistNav_ContextRequested(object sender, ContextRequestedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: SmartPlaylistInfo playlist }) return;
+        e.Handled = true;
+        OpenSmartPlaylistMenu(playlist, (FrameworkElement)sender);
+    }
+
+    private void OpenSmartPlaylistMenu(SmartPlaylistInfo playlist, FrameworkElement anchor, Point? position = null)
+    {
         _menuSmartPlaylist = playlist;
         var menu = new MenuFlyout { MenuFlyoutPresenterStyle = GlassMenuPresenterStyle() };
         var edit = new MenuFlyoutItem
@@ -91,14 +106,19 @@ public partial class MainWindow
         };
         menu.Items.Add(edit);
         menu.Items.Add(delete);
-        menu.ShowAt((FrameworkElement)sender, new FlyoutShowOptions { Position = e.GetPosition((UIElement)sender) });
+        if (position is { } point)
+            menu.ShowAt(anchor, new FlyoutShowOptions { Position = point });
+        else
+            menu.ShowAt(anchor);
     }
 
     private async Task ShowSmartPlaylistAsync(SmartPlaylistInfo playlist)
     {
         _viewMode = "smart_playlist";
         _smartPlaylistId = playlist.Id;
-        _base = await LoadAllTracksAsync($"smart_playlist/{playlist.Id}");
+        _smartCatalog ??= new LibraryCatalog(_api!);
+        await RefreshSmartCatalogAsync().ConfigureAwait(true);
+        if (_viewMode != "smart_playlist" || _smartPlaylistId != playlist.Id) return;
         _context = playlist.Name;
         _subPrefix = "智能歌单 · ";
         _backTarget = string.IsNullOrEmpty(_activeNav) ? "home" : _activeNav;
@@ -106,12 +126,54 @@ public partial class MainWindow
         ConfigureHeader(playlist.Name, "", sort: true, actions: true);
         BackButton.Visibility = Visibility.Visible;
         ShowDetailHero("智能歌单", playlist.Name,
-            $"{_base.Count:N0} 首 · {TotalDuration(_base)}", _api!.TextCover(playlist.Name, "smart"));
-        ApplyFilter();
+            $"{_smartCatalog.Total:N0} 首 · {TotalDuration(_base)}", _api!.TextCover(playlist.Name, "smart"));
+        RefreshTracks();
+    }
+
+    private string SmartCatalogPath(long id) =>
+        $"smart_playlist/{id}?order={Uri.EscapeDataString(_sortMode)}" +
+        (_sortDesc ? "&dir=desc" : "");
+
+    private async Task RefreshSmartCatalogAsync()
+    {
+        if (_smartCatalog is null || _smartPlaylistId <= 0) return;
+        await _smartCatalog.LoadFirstPageUrlAsync(SmartCatalogPath(_smartPlaylistId)).ConfigureAwait(true);
+        if (_viewMode != "smart_playlist" || _smartCatalog.Items.Count == 0 && _smartCatalog.Total > 0) return;
+        _base = _smartCatalog.Items.ToList();
+        foreach (var track in _base) PrepareTrack(track);
+        TrackList.ItemsSource = _smartCatalog.Items;
+        ViewSub.Text = $"{_subPrefix}{_smartCatalog.Total:N0} 首";
+        RefreshTracks();
+    }
+
+    private async Task LoadMoreSmartAsync()
+    {
+        if (_smartCatalog is null || _smartCatalog.IsLoading || string.IsNullOrEmpty(_smartCatalog.NextCursor)) return;
+        var before = _smartCatalog.Items.Count;
+        await _smartCatalog.LoadNextPageAsync().ConfigureAwait(true);
+        if (_viewMode != "smart_playlist" || _smartCatalog.Items.Count == before) return;
+        var added = _smartCatalog.Items.Skip(before).ToList();
+        foreach (var track in added) PrepareTrack(track);
+        _base.AddRange(added);
+        RefreshTracks();
+        ViewSub.Text = $"{_subPrefix}{_smartCatalog.Total:N0} 首";
+    }
+
+    private async Task EnsureSmartCatalogCompleteAsync()
+    {
+        if (_smartCatalog is null) return;
+        await RefreshSmartCatalogAsync().ConfigureAwait(true);
+        while (!string.IsNullOrEmpty(_smartCatalog.NextCursor))
+            await LoadMoreSmartAsync().ConfigureAwait(true);
     }
 
     private async Task<SmartPlaylistInfo?> EditSmartRuleAsync(SmartPlaylistInfo? existing)
     {
+        if (existing?.Rule is { } existingRule && !SmartRuleEditing.IsEditable(existingRule))
+        {
+            ShowToast("该规则包含 NOT、IN 或嵌套条件，暂不支持图形化编辑；原始规则未修改。");
+            return null;
+        }
         var name = new TextBox
         {
             Text = existing?.Name ?? "",

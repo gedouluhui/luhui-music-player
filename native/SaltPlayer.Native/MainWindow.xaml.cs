@@ -637,6 +637,7 @@ public sealed partial class MainWindow : Window
             ApplyLyricSettings(_boot.Settings);
 
             ApplyBootstrap(_boot);
+            await RefreshSmartPlaylistsAsync();
             await LoadLibraryAsync();
 
             SetBootStatus("正在恢复播放队列…");
@@ -1675,6 +1676,8 @@ public sealed partial class MainWindow : Window
 
     private async Task NavigateAsync(string tag)
     {
+        if (_viewMode == "smart_playlist")
+            _smartCatalog?.ReleasePages();
         if (_viewMode == "songs" && tag != "songs")
         {
             _catalog?.ReleasePages();
@@ -2242,7 +2245,9 @@ public sealed partial class MainWindow : Window
         _sortDesc = NaturalDesc(_sortMode);
         UpdateSortDirUi();
         if (!_ready) return;
-        if (_viewMode is "songs" or "favorites" or "history" or "playlist" or "album" or "artist")
+        if (_viewMode == "smart_playlist")
+            _ = RefreshSmartCatalogAsync();
+        else if (_viewMode is "songs" or "favorites" or "history" or "playlist" or "album" or "artist")
         {
             RefreshTracks();
         }
@@ -2273,6 +2278,22 @@ public sealed partial class MainWindow : Window
 
     private void RefreshTracks()
     {
+        if (_viewMode == "smart_playlist")
+        {
+            var smartTerm = SearchBox.Text.Trim();
+            var filtered = _base.Where(t => smartTerm.Length == 0 || Matches(t, smartTerm)).ToList();
+            var number = 0;
+            foreach (var track in filtered) track.RowNumber = ++number;
+            _view = filtered;
+            TrackList.ItemsSource = smartTerm.Length == 0 ? _smartCatalog?.Items : filtered;
+            TrackEmpty.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            TrackEmptyText.Text = smartTerm.Length > 0 ? $"没有找到“{smartTerm}”" : "这个智能歌单还没有匹配曲目";
+            ViewSub.Text = smartTerm.Length > 0
+                ? $"{_subPrefix}{filtered.Count:N0} / {_smartCatalog?.Total:N0} 首"
+                : $"{_subPrefix}{_smartCatalog?.Total:N0} 首";
+            UpdateAzRail();
+            return;
+        }
         if (_viewMode == "songs" && !_azMode && _catalog is not null)
         {
             _ = RefreshSongCatalogAsync();
@@ -2360,8 +2381,11 @@ public sealed partial class MainWindow : Window
 
     private void TrackScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
     {
-        if (_viewMode != "songs" || _azMode || e.IsIntermediate || sender is not ScrollViewer scroll) return;
-        if (scroll.VerticalOffset + scroll.ViewportHeight >= scroll.ExtentHeight - 240)
+        if (e.IsIntermediate || sender is not ScrollViewer scroll) return;
+        if (scroll.VerticalOffset + scroll.ViewportHeight < scroll.ExtentHeight - 240) return;
+        if (_viewMode == "smart_playlist")
+            _ = LoadMoreSmartAsync();
+        else if (_viewMode == "songs" && !_azMode)
             _ = LoadMoreSongsAsync();
     }
 
@@ -2398,7 +2422,9 @@ public sealed partial class MainWindow : Window
     {
         _sortDesc = !_sortDesc;
         UpdateSortDirUi();
-        if (_ready && _viewMode is "songs" or "favorites" or "history" or "playlist" or "album" or "artist")
+        if (_ready && _viewMode == "smart_playlist")
+            _ = RefreshSmartCatalogAsync();
+        else if (_ready && _viewMode is "songs" or "favorites" or "history" or "playlist" or "album" or "artist")
         {
             RefreshTracks();
         }
@@ -3369,6 +3395,7 @@ public sealed partial class MainWindow : Window
     {
         if (_player is null || _view.Count == 0) return;
         if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
+        else if (_viewMode == "smart_playlist") await EnsureSmartCatalogCompleteAsync();
         if (_view.Count == 0) return;
         await _player.PlayFromAsync(_view, 0, _context);
     }
@@ -3377,6 +3404,7 @@ public sealed partial class MainWindow : Window
     {
         if (_player is null || _view.Count == 0) return;
         if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
+        else if (_viewMode == "smart_playlist") await EnsureSmartCatalogCompleteAsync();
         if (_view.Count == 0) return;
         await _player.SetPlayModeAsync("shuffle");
         var shuffled = _view.OrderBy(_ => Random.Shared.Next()).ToList();
