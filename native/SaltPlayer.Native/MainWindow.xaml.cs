@@ -2570,6 +2570,7 @@ public sealed partial class MainWindow : Window
         var r = await _api!.GetAsync<PlaylistsResponse>("playlists");
         if (_boot is not null) _boot.Playlists = r.Items;
         PlaylistNav.ItemsSource = r.Items;
+        await RefreshSmartPlaylistsAsync();
     }
 
     private async Task AddTrackToPlaylistAsync(Track track, PlaylistInfo pl)

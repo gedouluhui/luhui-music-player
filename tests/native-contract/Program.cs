@@ -44,6 +44,13 @@ Test("cached track metadata refreshes without replacing object identity", () =>
     Check(cached.Title == "new" && cached.Duration == 20 && cached.Favorite,
         "cached metadata stayed stale");
 });
+Test("smart playlist JSON preserves nested rule", () =>
+{
+    var item = JsonSerializer.Deserialize<SaltPlayer.Native.Models.SmartPlaylistInfo>(
+        "{\"id\":1,\"name\":\"favorites\",\"track_count\":2,\"rule\":{\"op\":\"and\",\"rules\":[]}}");
+    Check(item!.Id == 1 && item.Name == "favorites" && item.TrackCount == 2
+        && item.Rule!.Value.ValueKind == JsonValueKind.Object, "smart playlist rule was lost");
+});
 
 object Decision(NativeState state)
 {

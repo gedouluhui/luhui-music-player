@@ -18,7 +18,7 @@ class TestAccessibilityContract(unittest.TestCase):
                     if node.get(XAML_NS + "Name")}
         required = ("SearchBox", "AzToggle", "PlayAllButton", "ShuffleButton",
                     "QueueButton", "PrevButton", "PlayButton", "NextButton",
-                    "LyricsButton")
+                    "LyricsButton", "SmartPlaylistAddButton")
         code = (XAML.parent / "MainWindow.xaml.cs").read_text(encoding="utf-8")
         for name in required:
             self.assertIn(name, controls)
