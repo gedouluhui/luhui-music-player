@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import backup, db, lyrics as lrc, metadata, playback, scanner, update
+from . import backup, db, lyrics as lrc, metadata, playback, rules, scanner, update
 from . import audioplay, downmix
 from .protocol import protocol_manifest
 from .textidx import pinyin_initial
@@ -730,6 +730,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "items": self._genres()})
         if path == "/api/playlists":
             return self._json({"ok": True, "items": db.list_playlists()})
+        if path == "/api/smart_playlists":
+            return self._json({"ok": True, "items": db.list_smart_playlists()})
+        if path.startswith("/api/smart_playlist/"):
+            sid = int(re.findall(r"\d+", path)[-1])
+            with db.read_snapshot():
+                limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
+                rows = db.smart_playlist_tracks(sid, limit, offset, db.list_cols("t."))
+                total = db.smart_playlist_count(sid)
+                next_cursor = (_track_cursor(offset + len(rows), fingerprint, generation, seed)
+                               if offset + len(rows) < total else None)
+                result = {"ok": True, "items": rows, "total": total,
+                          "next_cursor": next_cursor, "truncated": truncated}
+            return self._json(result)
         if path == "/api/favorites":
             with db.read_snapshot():
                 limit, offset, truncated, fingerprint, generation, seed = _track_page(q)
@@ -926,6 +939,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(r, 200 if r.get("ok") else 400)
         if path == "/api/excludes/remove":
             return self._json(db.remove_blacklist(str(body.get("path") or "").strip()))
+        if path == "/api/smart_playlists":
+            try:
+                sid = db.create_smart_playlist(body.get("name") or "", body.get("rule") or {})
+            except rules.RuleError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)},
+                                  409 if "已存在" in str(exc) else 400)
+            return self._json({"ok": True, "id": sid, "items": db.list_smart_playlists()})
+        if path == "/api/smart_playlists/save":
+            try:
+                db.update_smart_playlist(int(body["id"]), body.get("name") or "", body.get("rule") or {})
+            except rules.RuleError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)},
+                                  409 if "已存在" in str(exc) else 400)
+            return self._json({"ok": True, "items": db.list_smart_playlists()})
+        if path == "/api/smart_playlists/delete":
+            db.delete_smart_playlist(int(body["id"]))
+            return self._json({"ok": True, "items": db.list_smart_playlists()})
+        if path == "/api/smart_playlists/preview":
+            try:
+                with db.read_snapshot():
+                    result = db.preview_smart_rule(body.get("rule") or {}, 20, db.list_cols("t."))
+                return self._json({"ok": True, **result})
+            except rules.RuleError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
         if path == "/api/playlists":
             try:
                 pid = db.create_playlist(body.get("name") or "")

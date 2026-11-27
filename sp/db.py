@@ -8,8 +8,10 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from . import rules
 from .config import db_path, normalize_path
 
 SCHEMA = """
@@ -81,6 +83,17 @@ CREATE TABLE IF NOT EXISTS playlist_items (
     PRIMARY KEY (playlist_id, track_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pli_pos ON playlist_items(playlist_id, position);
+CREATE TABLE IF NOT EXISTS smart_playlists (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,
+    rule_json  TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    pinned     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_smart_playlists_order
+    ON smart_playlists(pinned DESC, sort_order, id);
 CREATE TABLE IF NOT EXISTS favorites (
     track_id INTEGER PRIMARY KEY,
     added_at REAL NOT NULL
@@ -101,7 +114,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 # 不同物的入口让人分不清点的是哪个。常量留着只为清理老库，不再用来造新行。
 LEGACY_FAV_PLAYLIST_NAME = "我喜欢的音乐"
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _LOCK = threading.RLock()
 _CONN: Optional[sqlite3.Connection] = None
 # 分页每翻一页都要 total，而 total 是 COUNT(*) 全表扫（实测 20k 首 30~50 ms）。
@@ -110,7 +123,7 @@ _CONN: Optional[sqlite3.Connection] = None
 _COUNT_CACHE: Dict[Any, Any] = {}
 _WRITE_GEN = 0
 _CATALOG_GEN = 0
-_CATALOG_SQL = re.compile(r"\b(?:tracks|playlists|playlist_items|favorites)\b", re.IGNORECASE)
+_CATALOG_SQL = re.compile(r"\b(?:tracks|playlists|playlist_items|smart_playlists|favorites)\b", re.IGNORECASE)
 
 
 def conn() -> sqlite3.Connection:
@@ -125,6 +138,16 @@ def conn() -> sqlite3.Connection:
             _CONN.executescript(SCHEMA)
             version = int(_CONN.execute("PRAGMA user_version").fetchone()[0])
             if version < SCHEMA_VERSION:
+                if version >= 1:
+                    backup_dir = Path(db_path()).parent / "backups"
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    backup_path = backup_dir / f"pre-v{SCHEMA_VERSION}-{time.time_ns()}.sqlite3"
+                    destination = sqlite3.connect(str(backup_path))
+                    try:
+                        _CONN.backup(destination)
+                        destination.commit()
+                    finally:
+                        destination.close()
                 _CONN.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             _CONN.commit()
             _seed()
@@ -832,6 +855,136 @@ def playlist_count(pid: int) -> int:
         (int(pid),),
     )
     return int(row["n"]) if row else 0
+
+
+# ---------------------------------------------------------------- smart playlists
+
+def _smart_name_conflict(c: sqlite3.Connection, name: str, exclude_id: Optional[int] = None) -> bool:
+    if c.execute("SELECT id FROM playlists WHERE name = ?", (name,)).fetchone():
+        return True
+    if exclude_id is None:
+        return c.execute("SELECT id FROM smart_playlists WHERE name = ?", (name,)).fetchone() is not None
+    return c.execute("SELECT id FROM smart_playlists WHERE name = ? AND id <> ?",
+                     (name, exclude_id)).fetchone() is not None
+
+
+def create_smart_playlist(name: str, rule: Dict[str, Any]) -> int:
+    normalized = rules.validate_rule(rule)
+    name = str(name or "").strip()[:80]
+    if not name:
+        raise ValueError("智能歌单名称不能为空")
+    payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    now = time.time()
+    global _WRITE_GEN, _CATALOG_GEN
+    with _LOCK:
+        c = conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            if _smart_name_conflict(c, name):
+                raise ValueError("歌单名称已存在")
+            row = c.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM smart_playlists").fetchone()
+            cur = c.execute(
+                "INSERT INTO smart_playlists(name, rule_json, sort_order, created_at, updated_at, pinned) "
+                "VALUES(?,?,?,?,?,0)", (name, payload, int(row["m"]) + 1, now, now))
+            new_id = int(cur.lastrowid)
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        _WRITE_GEN += 1
+        _CATALOG_GEN += 1
+        _COUNT_CACHE.clear()
+    return new_id
+
+
+def update_smart_playlist(sid: int, name: str, rule: Dict[str, Any]) -> None:
+    normalized = rules.validate_rule(rule)
+    sid = int(sid)
+    name = str(name or "").strip()[:80]
+    if not name:
+        raise ValueError("智能歌单名称不能为空")
+    payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    global _WRITE_GEN, _CATALOG_GEN
+    with _LOCK:
+        c = conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            if not c.execute("SELECT id FROM smart_playlists WHERE id = ?", (sid,)).fetchone():
+                raise ValueError("智能歌单不存在")
+            if _smart_name_conflict(c, name, sid):
+                raise ValueError("歌单名称已存在")
+            c.execute("UPDATE smart_playlists SET name = ?, rule_json = ?, updated_at = ? WHERE id = ?",
+                      (name, payload, time.time(), sid))
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        _WRITE_GEN += 1
+        _CATALOG_GEN += 1
+        _COUNT_CACHE.clear()
+
+
+def delete_smart_playlist(sid: int) -> None:
+    batch([("DELETE FROM smart_playlists WHERE id = ?", (int(sid),))])
+
+
+def get_smart_playlist(sid: int) -> Optional[Dict[str, Any]]:
+    row = query_one("SELECT * FROM smart_playlists WHERE id = ?", (int(sid),))
+    if not row:
+        return None
+    result = dict(row)
+    result["rule"] = json.loads(result.pop("rule_json"))
+    return result
+
+
+def list_smart_playlists() -> List[Dict[str, Any]]:
+    rows = query("SELECT * FROM smart_playlists ORDER BY pinned DESC, sort_order, id")
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["rule"] = json.loads(item.pop("rule_json"))
+        item["track_count"] = smart_playlist_count(int(item["id"]))
+        result.append(item)
+    return result
+
+
+def _smart_predicate(sid: int) -> tuple[str, List[Any]]:
+    item = get_smart_playlist(sid)
+    if item is None:
+        raise ValueError("智能歌单不存在")
+    return rules.compile_rule(item["rule"])
+
+
+def smart_playlist_count(sid: int) -> int:
+    predicate, args = _smart_predicate(sid)
+    row = query_one(f"SELECT COUNT(*) AS n FROM tracks t WHERE t.missing = 0 AND ({predicate})", args)
+    return int(row["n"]) if row else 0
+
+
+def smart_playlist_tracks(sid: int, limit: int = 0, offset: int = 0,
+                          cols: Optional[str] = None) -> List[Dict[str, Any]]:
+    predicate, args = _smart_predicate(sid)
+    sql = (f"SELECT {cols or list_cols('t.')} FROM tracks t "
+           f"WHERE t.missing = 0 AND ({predicate}) "
+           "ORDER BY t.artist, t.album, t.disc_no, t.track_no, t.id")
+    if limit:
+        sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
+    rows = query(sql, args)
+    fav = favorite_set()
+    return [{**dict(row), "favorite": row["id"] in fav} for row in rows]
+
+
+def preview_smart_rule(rule: Dict[str, Any], limit: int = 20,
+                       cols: Optional[str] = None) -> Dict[str, Any]:
+    predicate, args = rules.compile_rule(rule)
+    row = query_one(f"SELECT COUNT(*) AS n FROM tracks t WHERE t.missing = 0 AND ({predicate})", args)
+    total = int(row["n"]) if row else 0
+    sql = (f"SELECT {cols or list_cols('t.')} FROM tracks t "
+           f"WHERE t.missing = 0 AND ({predicate}) "
+           "ORDER BY t.artist, t.album, t.disc_no, t.track_no, t.id LIMIT ?")
+    rows = query(sql, args + [max(1, min(int(limit), 20))])
+    fav = favorite_set()
+    return {"total": total, "items": [{**dict(r), "favorite": r["id"] in fav} for r in rows]}
 
 
 def add_to_playlist(pid: int, track_ids: List[int], position: int = -1) -> int:
