@@ -1,0 +1,16 @@
+{
+  "tracks": 100000,
+  "build_seconds": 48.841389,
+  "repetitions": 30,
+  "query_ms": 60.3342,
+  "query_p50_ms": 60.3342,
+  "query_p95_ms": 94.075675,
+  "filtered_p50_ms": 37.05035,
+  "filtered_p95_ms": 48.55649,
+  "environment": {
+    "python": "3.12.3",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "cpu_count": 20
+  }
+}

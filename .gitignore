@@ -29,3 +29,4 @@ tools/*
 !tools/generate_sbom.py
 !tools/diagnostic_bundle.py
 !tools/run_ci.py
+!tools/benchmark_scale.py

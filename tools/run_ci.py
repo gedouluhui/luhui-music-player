@@ -88,7 +88,10 @@ def main() -> int:
                 ok = run(kind, [sys.executable, "-m", "unittest",
                                 "tests.test_update", "tests.test_portable", "-v"], env)
             elif kind == "performance":
-                ok = run(kind, [sys.executable, "-m", "unittest", "tests.test_scale", "-v"], env)
+                report = Path(folder) / "benchmark.json"
+                ok = run(kind, [sys.executable, "tools/benchmark_scale.py",
+                                "--tracks", "100000", "--repetitions", "10",
+                                "--json", str(report), "--max-p95-ms", "500"], env)
             elif kind == "a11y":
                 ok = run(kind, [sys.executable, "-m", "unittest",
                                 "tests.test_accessibility_contract", "tests.test_theme_contrast", "-v"], env)
