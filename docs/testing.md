@@ -38,6 +38,14 @@ python -m unittest tests.test_native_boot_contract -v
 
 2026-11-28 隔离私有桌面复现：初始 `rate=1.0` 曾在新版快速启动后被写成 `0.5`；1.2.3 增加初始化回调抑制和 pre-API 保存拒绝后，同一夹具启动落盘仍为 `rate=1.0`。
 
+## 完整播放队列回归
+
+```bash
+python -m unittest tests.test_native_boot_contract -v
+```
+
+2026-11-28 本机 1792 首曲库实测：点击“全部歌曲”中的曲目会先补齐当前搜索/排序下的全部分页，再建立队列；9 页加载耗时 0.191–0.290 秒。私有桌面 `queueall` 场景记录 `play-from n=1792` 与 `queue-all count=1792 total=1792`。分页失败时中止起播并提示，不静默截断为第一页 200 首，也不无限重试。
+
 ## 验收纪律
 
 - 新行为先写失败测试，再实现。
