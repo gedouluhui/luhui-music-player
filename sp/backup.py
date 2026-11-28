@@ -9,8 +9,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 
-from . import db, scanner
+from . import db
 from .config import data_root
+from .lazy_module import LazyModule
+
+# Restore is the only operation that needs the scanner lock. Keep backup status
+# and creation cheap enough for the API startup path.
+scanner = LazyModule("sp.scanner")
 
 
 def backup_dir() -> Path:

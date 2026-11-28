@@ -18,8 +18,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import api, db, playback, scanner
+from . import api, db, playback
 from .config import APP_NAME, data_root, normalize_path, port_path
+from .lazy_module import LazyModule
+
+# Folder scans are deferred until a library exists or the user asks for one.
+scanner = LazyModule("sp.scanner")
 
 MUTEX_PREFIX = "Global\\LuHuiMusic.SingleInstance.Mutex."
 ERROR_ALREADY_EXISTS = 183

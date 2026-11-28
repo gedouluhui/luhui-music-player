@@ -7,7 +7,7 @@ python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs,upda
 ```
 
 - `static`：Python 编译检查。
-- `unit`：全部 unittest，包括协议、事务、扫描、分页、ReplayGain、备份、诊断、安全、智能歌单规则/迁移/API 与 Node.js Web 游标契约。
+- `unit`：全部 unittest，包括协议、事务、扫描、分页、ReplayGain、备份、诊断、安全、智能歌单规则/迁移/API、冷启动导入边界与 Node.js Web 游标契约。
 - `contracts`：把生产 C# 模型与 PlayerService 复制到独立测试项目执行，不启动 WinUI。
 - `audio`：`tools/test_audioplay.py`，离线 PCM、fake stream、变异对照，不开真实设备。
 - `lyrics`：示例 LRC 解析。
@@ -17,6 +17,16 @@ python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs,upda
 - `performance`：10 万首真实 SQLite 夹具上的默认/筛选/智能歌单查询，p95 硬门 500ms；另测 20 条规则栏冷加载（硬门 2s）与宽规则连续 20 页导航（硬门 3s）。1200 首功能夹具仍覆盖分页、排序、收藏过滤与长队列恢复。
 - `a11y`：主要控件读屏名称、系统焦点视觉与高对比配色契约。
 - `ui`：.NET 10 Release 构建、生成示例曲库、私有桌面启动与截图，不抢用户前台。
+
+## 冷启动回归
+
+```bash
+python -m unittest tests.test_startup_imports -v
+```
+
+测试在独立子进程和临时 `SALTPLAYER_DATA` 中导入真实启动入口，并实际请求 `/api/bootstrap`；两者都不得把 NumPy、SciPy、Pillow、mutagen、PortAudio 或 imageio-ffmpeg 载入 `sys.modules`。另覆盖扫描封面清理的原签名和延迟代理的属性补丁转发。
+
+2026-11-28 本机使用桌面便携版 Python 实测：修复前热路径端口握手 1.2–1.3 秒，修复后三次为 0.141–0.147 秒；修复后健康检查三次为 0.144–0.231 秒。另有冷文件缓存基线 10.55 秒（`backend.log`）和一次新解释器路径 14.746 秒；这些是单次观测，不当作稳定分位数。
 
 ## 验收纪律
 

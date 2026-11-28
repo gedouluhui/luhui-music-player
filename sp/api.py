@@ -25,12 +25,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import backup, db, lyrics as lrc, metadata, playback, rules, scanner, update
-from . import audioplay, downmix
-from .protocol import protocol_manifest
-from .textidx import pinyin_initial
+from . import backup, db, lyrics as lrc, playback, rules, update
+from . import downmix
 from .config import (APP_NAME, LYRIC_EXTS, data_root, normalize_path, port_path,
                      settings_path, web_root)
+from .lazy_module import LazyModule
+from .protocol import protocol_manifest
+from .textidx import pinyin_initial
+
+# Starting the API must not touch the audio device stack or image/tag libraries.
+# These proxies keep the existing call sites intact while moving NumPy/SciPy,
+# PortAudio, Pillow and mutagen imports to the first endpoint that really needs them.
+audioplay = LazyModule("sp.audioplay")
+metadata = LazyModule("sp.metadata")
+scanner = LazyModule("sp.scanner")
 
 MIME_BY_EXT = {
     ".mp3": "audio/mpeg", ".flac": "audio/flac", ".m4a": "audio/mp4", ".mp4": "audio/mp4",

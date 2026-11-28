@@ -14,7 +14,22 @@ from typing import Any, Dict, List, Optional
 
 from . import db
 from .config import AUDIO_EXTS, normalize_path
-from .metadata import cover_cache_trim, read_track_metadata
+from .lazy_module import LazyModule
+
+# Status snapshots are requested during boot. Tag/cover parsing is only needed
+# once a scan actually reaches a file, so keep Pillow and mutagen off that path.
+metadata = LazyModule("sp.metadata")
+
+
+def cover_cache_trim(max_bytes: Optional[int] = None) -> Dict[str, int]:
+    """Compatibility wrapper; importing the scanner alone stays lightweight."""
+    return metadata.cover_cache_trim(max_bytes)
+
+
+def read_track_metadata(path: str) -> Dict[str, Any]:
+    """Compatibility wrapper used by scans and existing embedders/tests."""
+    return metadata.read_track_metadata(path)
+
 
 JUNK_DIRS = {
     "$recycle.bin", "system volume information", "#recycle", "@eadir", ".ds_store",
