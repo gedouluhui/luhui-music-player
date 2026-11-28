@@ -40,7 +40,17 @@ Copy-Item (Join-Path $Root "README.md") $Stage
 
 $PackagedPython = Join-Path $Backend "python/python.exe"
 $GetPip = Join-Path $OutputRoot "get-pip.py"
-Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile $GetPip
+$GetPipHash = "356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98"
+$GetPipActual = if (Test-Path -LiteralPath $GetPip) {
+    (Get-FileHash -LiteralPath $GetPip -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+if ($GetPipActual -ne $GetPipHash) {
+    python -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" `
+        "https://bootstrap.pypa.io/get-pip.py" $GetPip
+    if ($LASTEXITCODE -ne 0) { throw "get-pip download failed" }
+    $GetPipActual = (Get-FileHash -LiteralPath $GetPip -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+if ($GetPipActual -ne $GetPipHash) { throw "get-pip hash mismatch" }
 & $PackagedPython $GetPip --no-warn-script-location
 if ($LASTEXITCODE -ne 0) { throw "pip bootstrap failed" }
 $Pth = Get-ChildItem (Join-Path $Backend "python") -Filter "python*._pth" | Select-Object -First 1
