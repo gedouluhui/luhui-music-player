@@ -929,6 +929,11 @@ public sealed partial class MainWindow : Window
             if (Environment.GetEnvironmentVariable("SALTPLAYER_SILENCE") == "1" &&
                 _player is not null && _view.Count > 0)
             {
+                if (!await EnsureSongCatalogCompleteAsync())
+                {
+                    Trace("audit play-error complete catalog");
+                    return;
+                }
                 await _player.PlayFromAsync(_view, Math.Min(4, _view.Count - 1), _context);
                 await Task.Delay(1200);
                 var row = _player.Current is null ? -1 : _view.FindIndex(t => t.Id == _player.Current.Id);
@@ -938,7 +943,7 @@ public sealed partial class MainWindow : Window
                     await Task.Delay(700);
                 }
                 Trace($"audit play \"{_player.Current?.TitleText}\" playing={_player.IsPlaying} " +
-                      $"row={row} hero={DetailHero.Visibility}");
+                      $"row={row} queue={_player.Queue.Count}/{_catalog?.Total} hero={DetailHero.Visibility}");
                 await ShotAsync("09-playing.png");
                 Trace("audit smtc " + (_media?.DebugState() ?? "none"));
 
@@ -2337,13 +2342,13 @@ public sealed partial class MainWindow : Window
         UpdateAzRail();
     }
 
-    private async Task RefreshSongCatalogAsync()
+    private async Task<bool> RefreshSongCatalogAsync()
     {
-        if (_catalog is null) return;
+        if (_catalog is null) return false;
         try
         {
             await _catalog.LoadFirstPageAsync(SearchBox.Text.Trim(), _sortMode, _sortDesc);
-            if (_viewMode != "songs" || _azMode) return;
+            if (_viewMode != "songs" || _azMode) return false;
             _base = _catalog.Items.ToList();
             _view = _base;
             foreach (var track in _view) PrepareTrack(track);
@@ -2355,21 +2360,23 @@ public sealed partial class MainWindow : Window
                 ? $"{_subPrefix}{_catalog.Total:N0} 首"
                 : $"{_subPrefix}{_view.Count:N0} / {_catalog.Total:N0} 首";
             UpdateAzRail();
+            return true;
         }
         catch (Exception ex)
         {
             ShowToast("曲库加载失败：" + ex.Message);
+            return false;
         }
     }
 
-    private async Task LoadMoreSongsAsync()
+    private async Task<bool> LoadMoreSongsAsync()
     {
-        if (_catalog is null || _catalog.IsLoading || string.IsNullOrEmpty(_catalog.NextCursor)) return;
+        if (_catalog is null || _catalog.IsLoading || string.IsNullOrEmpty(_catalog.NextCursor)) return false;
         var before = _catalog.Items.Count;
         try
         {
             await _catalog.LoadNextPageAsync();
-            if (_viewMode != "songs" || _azMode || _catalog.Items.Count == before) return;
+            if (_viewMode != "songs" || _azMode || _catalog.Items.Count == before) return false;
             var added = _catalog.Items.Skip(before).ToList();
             foreach (var track in added) PrepareTrack(track);
             // 后续页只追加引用，不反复复制已加载的整份列表。
@@ -2378,19 +2385,22 @@ public sealed partial class MainWindow : Window
             ViewSub.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
                 ? $"{_subPrefix}{_catalog.Total:N0} 首"
                 : $"{_subPrefix}{_view.Count:N0} / {_catalog.Total:N0} 首";
+            return true;
         }
         catch (Exception ex)
         {
             ShowToast("继续加载失败：" + ex.Message);
+            return false;
         }
     }
 
-    private async Task EnsureSongCatalogCompleteAsync()
+    private async Task<bool> EnsureSongCatalogCompleteAsync()
     {
-        if (_catalog is null) return;
-        await RefreshSongCatalogAsync();
+        if (_catalog is null) return false;
+        if (!await RefreshSongCatalogAsync()) return false;
         while (!string.IsNullOrEmpty(_catalog.NextCursor))
-            await LoadMoreSongsAsync();
+            if (!await LoadMoreSongsAsync()) return false;
+        return true;
     }
 
     private void TrackScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
@@ -2484,6 +2494,7 @@ public sealed partial class MainWindow : Window
     private async void TrackList_ItemClick(object sender, ItemClickEventArgs e)
     {
         if (_player is null || e.ClickedItem is not Track track) return;
+        if (_viewMode == "songs" && !_azMode && !await EnsureSongCatalogCompleteAsync()) return;
         var index = _view.IndexOf(track);
         if (index < 0) return;
         await _player.PlayFromAsync(_view, index, _context);
@@ -2690,6 +2701,7 @@ public sealed partial class MainWindow : Window
                     }
                     else
                     {
+                        if (_viewMode == "songs" && !_azMode && !await EnsureSongCatalogCompleteAsync()) return;
                         var vi = _view.IndexOf(track);
                         if (vi >= 0) await _player.PlayFromAsync(_view, vi, _context);
                         else await _player.PlayFromAsync(new[] { track }, 0, track.AlbumText);
@@ -3408,7 +3420,7 @@ public sealed partial class MainWindow : Window
     private async void PlayAll_Click(object sender, RoutedEventArgs e)
     {
         if (_player is null || _view.Count == 0) return;
-        if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
+        if (_viewMode == "songs" && !_azMode && !await EnsureSongCatalogCompleteAsync()) return;
         else if (_viewMode == "smart_playlist")
         {
             if (!await EnsureSmartCatalogCompleteAsync()) return;
@@ -3420,7 +3432,7 @@ public sealed partial class MainWindow : Window
     private async void Shuffle_Click(object sender, RoutedEventArgs e)
     {
         if (_player is null || _view.Count == 0) return;
-        if (_viewMode == "songs" && !_azMode) await EnsureSongCatalogCompleteAsync();
+        if (_viewMode == "songs" && !_azMode && !await EnsureSongCatalogCompleteAsync()) return;
         else if (_viewMode == "smart_playlist")
         {
             if (!await EnsureSmartCatalogCompleteAsync()) return;

@@ -44,6 +44,24 @@ class TestNativeBootContract(unittest.TestCase):
         self.assertLess(queue_save.index("if (_api is null) return;"),
                         queue_save.index("_pendingPatch[key] = value!;"))
 
+    def test_song_track_click_builds_complete_queue(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("private async void TrackList_ItemClick")
+        end = source.index("private async void QueueList_ItemClick", start)
+        handler = source[start:end]
+        self.assertIn("if (_viewMode == \"songs\" && !_azMode && !await EnsureSongCatalogCompleteAsync()) return;",
+                      handler)
+        self.assertLess(handler.index("EnsureSongCatalogCompleteAsync"),
+                        handler.index("PlayFromAsync(_view"))
+
+    def test_complete_song_catalog_reports_paging_failure(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("private async Task<bool> EnsureSongCatalogCompleteAsync")
+        end = source.index("private void TrackScroll_ViewChanged", start)
+        method = source[start:end]
+        self.assertIn("private async Task<bool> EnsureSongCatalogCompleteAsync", method)
+        self.assertIn("if (!await LoadMoreSongsAsync()) return false;", method)
+
     def test_boot_loads_smart_playlists_before_ready(self):
         source = CODE.read_text(encoding="utf-8")
         start = source.index("private async Task BootAsync()")
