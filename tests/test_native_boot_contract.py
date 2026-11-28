@@ -23,6 +23,27 @@ class TestNativeBootContract(unittest.TestCase):
         self.assertGreaterEqual(source.count("_ = RefreshSmartCatalogAsync();"), 2)
         self.assertIn("_ = LoadMoreSmartAsync();", source)
 
+    def test_initialization_suppresses_settings_callbacks(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("public MainWindow()")
+        end = source.index("private void HeroCard_SizeChanged", start)
+        constructor = source[start:end]
+        self.assertIn("_settingsPopulating = true;", constructor)
+        self.assertIn("_settingsPopulating = false;", constructor)
+        self.assertLess(constructor.index("_settingsPopulating = true;"),
+                        constructor.index("InitializeComponent();"))
+        self.assertLess(constructor.index("InitializeComponent();"),
+                        constructor.index("_settingsPopulating = false;"))
+
+    def test_pre_api_settings_changes_are_not_queued(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("private void QueueSave(")
+        end = source.index("private bool? _settingsWide", start)
+        queue_save = source[start:end]
+        self.assertIn("if (_api is null) return;", queue_save)
+        self.assertLess(queue_save.index("if (_api is null) return;"),
+                        queue_save.index("_pendingPatch[key] = value!;"))
+
     def test_boot_loads_smart_playlists_before_ready(self):
         source = CODE.read_text(encoding="utf-8")
         start = source.index("private async Task BootAsync()")

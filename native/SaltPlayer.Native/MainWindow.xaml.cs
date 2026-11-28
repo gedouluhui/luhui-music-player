@@ -150,7 +150,18 @@ public sealed partial class MainWindow : Window
 
     public MainWindow()
     {
-        InitializeComponent();
+        // XAML 解析会触发滑杆/开关的默认 ValueChanged/Toggled。此时 API 与磁盘
+        // 设置都还没加载，不能把这些控件默认值排队写回（倍速滑杆默认 0.5 曾
+        // 因此把用户的 1.0× 覆盖掉）。整个初始化阶段统一抑制设置保存回调。
+        _settingsPopulating = true;
+        try
+        {
+            InitializeComponent();
+        }
+        finally
+        {
+            _settingsPopulating = false;
+        }
 
         _accentBrush = (Brush)Application.Current.Resources["AccentBrush"];
         _dimBrush = (Brush)Application.Current.Resources["TextTertiaryBrush"];
@@ -3995,6 +4006,10 @@ public sealed partial class MainWindow : Window
 
     private void QueueSave(string key, object? value, bool configure = false, bool restart = false)
     {
+        // Controls can still raise programmatic changes while the shell is booting.
+        // Never retain those values for a later API attach: they are defaults, not
+        // user edits, and would overwrite the settings loaded from disk.
+        if (_api is null) return;
         _pendingPatch[key] = value!;
         _pendingConfigure |= configure;
         _pendingRestart |= restart;
