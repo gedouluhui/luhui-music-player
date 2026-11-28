@@ -680,6 +680,19 @@ public sealed partial class MainWindow : Window
             {
                 await AutoskipScenarioAsync();
             }
+            else if (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_SCENARIO") == "queueall")
+            {
+                await GoToAsync("songs");
+                if (!await EnsureSongCatalogCompleteAsync())
+                {
+                    Trace("queue-all error complete catalog");
+                }
+                else if (_view.Count > 0 && _player is not null)
+                {
+                    await _player.PlayFromAsync(_view, 0, "queue-all");
+                    Trace($"queue-all count={_player.Queue.Count} total={_catalog?.Total}");
+                }
+            }
             else if (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_SCENARIO") == "lyricsfullscreen")
             {
                 if (_player is not null && _allTracks.Count > 0 && _player.Current is null)
