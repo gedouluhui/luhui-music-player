@@ -1059,6 +1059,17 @@ def run() -> int:
     return code
 
 
+def warm_audio_stack() -> bool:
+    """Preload the audio engine after the UI can boot, without opening a device."""
+    try:
+        from . import audioplay  # noqa: F401 - import is the warmup
+        return True
+    except Exception:
+        # A missing optional runtime must still leave the library UI usable; the
+        # first real audio request will surface the normal unavailable error.
+        return False
+
+
 def run_server_only(print_url: bool = True, port: Optional[int] = None) -> int:
     """Headless mode: serves the same UI at http://127.0.0.1:<port>/ for browser testing.
 
@@ -1079,6 +1090,11 @@ def run_server_only(print_url: bool = True, port: Optional[int] = None) -> int:
     # 端口用这一行报回去。让 Shell 先 PickFreePort 再交给子进程，中间那段窗口
     # 会被别的进程抢走（抢到后子进程绑定失败，界面表现为「后端启动失败」）。
     print(f"SALTPLAYER_PORT={server.port}", flush=True)
+    if os.environ.get("SALTPLAYER_NATIVE_SHELL") == "1":
+        # The shell can render its library while the audio stack warms in the
+        # background. This moves the one-time SciPy/NumPy load off the first
+        # play click without delaying the port handshake or opening a device.
+        threading.Thread(target=warm_audio_stack, name="audio-warm", daemon=True).start()
     api.WINDOW_HOOKS.update({k: (lambda *a, **k: {"ok": False})
                              for k in ("focus", "show", "theme", "about", "quit", "mini")})
     # 浏览器/无头模式没有原生药丸：让 GET /api/mini/state 明确回「这条通道不存在」。

@@ -21,9 +21,9 @@
     <AssemblyTitle>LuHui音乐播放器</AssemblyTitle>
     <Product>LuHui音乐播放器</Product>
     <Description>LuHui音乐播放器</Description>
-    <Version>1.2.1</Version>
-    <AssemblyVersion>1.2.1.0</AssemblyVersion>
-    <FileVersion>1.2.1.0</FileVersion>
+    <Version>1.2.2</Version>
+    <AssemblyVersion>1.2.2.0</AssemblyVersion>
+    <FileVersion>1.2.2.0</FileVersion>
   </PropertyGroup>
   <ItemGroup>
     <Content Include="Assets\**" CopyToOutputDirectory="PreserveNewest" />
