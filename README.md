@@ -9,6 +9,7 @@
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%201809%2B%20%2F%2011%20x64-lightgrey">
 <img alt="license" src="https://img.shields.io/badge/license-GPL--3.0-blue">
 <img alt="output" src="https://img.shields.io/badge/output-WASAPI%20shared%20%2F%20exclusive-informational">
+<img alt="OpenSSF Scorecard" src="https://api.securityscorecards.dev/projects/github.com/gedouluhui/luhui-music-player/badge">
 </p>
 
 *A local music player for Windows: a WinUI 3 shell, a loopback-only Python audio service, and WASAPI output with optional bit-perfect exclusive mode.*
