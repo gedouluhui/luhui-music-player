@@ -1708,6 +1708,14 @@ public sealed partial class MainWindow : Window
         if (radio is not null && radio.IsChecked != true) radio.IsChecked = true;
     }
 
+    private void ClearNavChecks()
+    {
+        RadioButton?[] radios = { NavHome, NavFavorites, NavHistory, NavRadio, NavSongs,
+            NavAlbums, NavArtists, NavFolders, NavGenres, NavSettings };
+        foreach (var radio in radios)
+            if (radio is not null && radio.IsChecked == true) radio.IsChecked = false;
+    }
+
     private async Task NavigateAsync(string tag)
     {
         if (_viewMode == "smart_playlist")
@@ -1822,6 +1830,24 @@ public sealed partial class MainWindow : Window
     {
         if (_viewMode == "songs" && mode != "songs") ResetAzState();
         _viewMode = mode;
+        // 侧栏高亮必须跟着当前页走：专辑详情归「专辑」、艺术家详情归「艺术家」，
+        // 歌单/智能歌单没有对应的 RadioButton，清掉上一个分区的高亮而不是留着误导。
+        switch (mode)
+        {
+            case "album": SetNavChecked("albums"); break;
+            case "artist": SetNavChecked("artists"); break;
+            case "folder": SetNavChecked("folders"); break;
+            case "genre": SetNavChecked("genres"); break;
+            case "playlist":
+            case "smart_playlist":
+                ClearNavChecks();
+                break;
+            default:
+                if (mode is "home" or "favorites" or "history" or "radio" or "songs"
+                    or "albums" or "artists" or "folders" or "genres" or "settings")
+                    SetNavChecked(mode);
+                break;
+        }
     }
 
     private void ResetAzState()
@@ -2219,7 +2245,7 @@ public sealed partial class MainWindow : Window
         _base = await LoadAllTracksAsync(url);
         _context = album.Album;
         _subPrefix = album.Year is > 0 ? $"{album.ArtistText} · {album.Year} · " : $"{album.ArtistText} · ";
-        _backTarget = "albums";
+        _backTarget = _activeNav is "home" or "albums" ? _activeNav : "albums";
         ShowOnly(TracksView);
         ConfigureHeader(album.Album, "", sort: true, actions: true);
         BackButton.Visibility = Visibility.Visible;
@@ -2237,7 +2263,7 @@ public sealed partial class MainWindow : Window
         _base = await LoadAllTracksAsync(url);
         _context = artist.Name;
         _subPrefix = $"{artist.Albums:N0} 张专辑 · ";
-        _backTarget = "artists";
+        _backTarget = _activeNav is "home" or "artists" ? _activeNav : "artists";
         ShowOnly(TracksView);
         ConfigureHeader(artist.Name, "", sort: true, actions: true);
         BackButton.Visibility = Visibility.Visible;
@@ -2359,16 +2385,19 @@ public sealed partial class MainWindow : Window
         if (_viewMode == "smart_playlist")
         {
             var smartTerm = SearchBox.Text.Trim();
-            var filtered = _base.Where(t => smartTerm.Length == 0 || Matches(t, smartTerm)).ToList();
+            // 搜索已在服务端分页前做完（SmartCatalogPath 带 q）；这里再做一次客户端
+            // 过滤既重复又只过滤已加载页，还会把条目换成新 List 打断翻页追加。
             var number = 0;
-            foreach (var track in filtered) track.RowNumber = ++number;
-            _view = filtered;
-            TrackList.ItemsSource = smartTerm.Length == 0 ? _smartCatalog?.Items : filtered;
-            TrackEmpty.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            foreach (var track in _base) track.RowNumber = ++number;
+            _view = _base;
+            if (_smartCatalog is not null) TrackList.ItemsSource = _smartCatalog.Items;
+            else TrackList.ItemsSource = _base;
+            var smartTotal = _smartCatalog?.Total ?? _view.Count;
+            TrackEmpty.Visibility = _view.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             TrackEmptyText.Text = smartTerm.Length > 0 ? $"没有找到“{smartTerm}”" : "这个智能歌单还没有匹配曲目";
             ViewSub.Text = smartTerm.Length > 0
-                ? $"{_subPrefix}{filtered.Count:N0} / {_smartCatalog?.Total:N0} 首"
-                : $"{_subPrefix}{_smartCatalog?.Total:N0} 首";
+                ? $"{_subPrefix}{smartTotal:N0} 首 · 搜索“{smartTerm}”"
+                : $"{_subPrefix}{smartTotal:N0} 首";
             UpdateAzRail();
             return;
         }
@@ -2403,6 +2432,17 @@ public sealed partial class MainWindow : Window
         UpdateAzRail();
     }
 
+    private string SearchSubtitle(int loaded, int total)
+    {
+        var term = SearchBox.Text.Trim();
+        if (term.Length == 0) return $"{_subPrefix}{total:N0} 首";
+        // 服务端 total 已经是「匹配搜索词的总数」：再显示成「0 / 0 首」会让人以为
+        // 分母是整库；只在还有未加载页时提示已加载/总数。
+        return loaded < total
+            ? $"{_subPrefix}{loaded:N0} / {total:N0} 首 · 搜索“{term}”"
+            : $"{_subPrefix}{total:N0} 首 · 搜索“{term}”";
+    }
+
     private async Task<bool> RefreshSongCatalogAsync()
     {
         if (_catalog is null) return false;
@@ -2412,14 +2452,21 @@ public sealed partial class MainWindow : Window
             if (_viewMode != "songs" || _azMode) return false;
             _base = _catalog.Items.ToList();
             _view = _base;
-            foreach (var track in _view) PrepareTrack(track);
+            var number = 0;
+            foreach (var track in _view)
+            {
+                PrepareTrack(track);
+                // 行号必须是可见顺序 1..N；留 0 会让 NumberText 回落到专辑内 track_no，
+                // 「所有歌曲」的 # 列于是变成 1,2,1,2…（网页版已按同一口径修过）。
+                track.RowNumber = ++number;
+            }
             TrackList.ItemsSource = _catalog.Items;
             TrackEmpty.Visibility = _view.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             TrackEmptyText.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
                 ? "这里还没有歌曲" : $"没有找到“{SearchBox.Text.Trim()}”";
             ViewSub.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
                 ? $"{_subPrefix}{_catalog.Total:N0} 首"
-                : $"{_subPrefix}{_view.Count:N0} / {_catalog.Total:N0} 首";
+                : SearchSubtitle(_view.Count, _catalog.Total);
             UpdateAzRail();
             return true;
         }
@@ -2439,13 +2486,17 @@ public sealed partial class MainWindow : Window
             await _catalog.LoadNextPageAsync();
             if (_viewMode != "songs" || _azMode || _catalog.Items.Count == before) return false;
             var added = _catalog.Items.Skip(before).ToList();
-            foreach (var track in added) PrepareTrack(track);
+            for (var i = 0; i < added.Count; i++)
+            {
+                PrepareTrack(added[i]);
+                added[i].RowNumber = before + i + 1;
+            }
             // 后续页只追加引用，不反复复制已加载的整份列表。
             _view.AddRange(added);
             _base = _view;
             ViewSub.Text = string.IsNullOrWhiteSpace(SearchBox.Text)
                 ? $"{_subPrefix}{_catalog.Total:N0} 首"
-                : $"{_subPrefix}{_view.Count:N0} / {_catalog.Total:N0} 首";
+                : SearchSubtitle(_view.Count, _catalog.Total);
             return true;
         }
         catch (Exception ex)
@@ -3013,12 +3064,22 @@ public sealed partial class MainWindow : Window
         OpenPlaylistMenu(pl, (FrameworkElement)sender, e.GetPosition((UIElement)sender));
     }
 
-    private void OpenPlaylistMenu(PlaylistInfo playlist, FrameworkElement anchor, Point position)
+    private void PlaylistNav_ContextRequested(object sender, ContextRequestedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: PlaylistInfo pl }) return;
+        e.Handled = true;
+        OpenPlaylistMenu(pl, (FrameworkElement)sender);
+    }
+
+    private void OpenPlaylistMenu(PlaylistInfo playlist, FrameworkElement anchor, Point? position = null)
     {
         EnsurePlaylistMenu();
         _menuPlaylist = playlist;
         _pmiPin!.Text = playlist.Pinned != 0 ? "取消置顶" : "置顶";
-        _playlistMenu!.ShowAt(anchor, new FlyoutShowOptions { Position = position });
+        if (position is { } point)
+            _playlistMenu!.ShowAt(anchor, new FlyoutShowOptions { Position = point });
+        else
+            _playlistMenu!.ShowAt(anchor);
     }
 
     private async void PlaylistMenu_Click(object sender, RoutedEventArgs e)
@@ -3457,7 +3518,8 @@ public sealed partial class MainWindow : Window
     {
         if (!_ready) return;
         if ((sender as FrameworkElement)?.DataContext is not AlbumInfo album) return;
-        await ShowAlbumAsync(album);
+        try { await ShowAlbumAsync(album); }
+        catch (Exception ex) { ShowToast("专辑加载失败：" + ex.Message); }
     }
 
     private async void TrackCard_Click(object sender, RoutedEventArgs e)
@@ -3532,8 +3594,13 @@ public sealed partial class MainWindow : Window
         if (_player is null) return;
         if (_player.Current is null)
         {
-            var list = _view.Count > 0 ? _view : _allTracks;
-            if (list.Count > 0) await _player.PlayFromAsync(list, 0, _context);
+            // 没有当前曲时按所在页起播：首页用最近/新入库，列表页用当前可见列表。
+            // 旧实现直接读 _view，从上一页切回首页后 _view 还是上一页的残留列表。
+            var list = _viewMode == "home"
+                ? (_recent.Count > 0 ? _recent : _fresh.Count > 0 ? _fresh : _allTracks)
+                : (_view.Count > 0 ? _view : _allTracks);
+            var ctx = _viewMode == "home" ? "此刻" : _context;
+            if (list.Count > 0) await _player.PlayFromAsync(list, 0, ctx);
             return;
         }
         await _player.ToggleAsync();
@@ -4191,7 +4258,7 @@ public sealed partial class MainWindow : Window
             SelectByTag(SetCrossfade, _set.CrossfadeSec.ToString("0.###"));
             if (SetCrossfade.SelectedIndex < 0) SelectByTag(SetCrossfade, "0");
             SetCrossfadeRow.Opacity = _set.Gapless ? 1 : 0.4;
-            var rate = Math.Clamp(_set.Rate <= 0 ? 1 : _set.Rate, 0.5, 2);
+            var rate = Math.Clamp(_set.Rate <= 0 ? 1 : _set.Rate, 0.5, 4);
             SetRate.Value = rate;
             SetRateText.Text = rate.ToString("0.00") + "×";
 
@@ -4728,7 +4795,7 @@ public sealed partial class MainWindow : Window
     private void SetRate_Changed(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_settingsPopulating) return;
-        var v = Math.Clamp(e.NewValue, 0.5, 2);
+        var v = Math.Clamp(e.NewValue, 0.5, 4);
         SetRateText.Text = v.ToString("0.00") + "×";
         _set.Rate = v;
         QueueSave("rate", v, restart: true);
@@ -4778,14 +4845,14 @@ public sealed partial class MainWindow : Window
         var mode = ComboTag(SetReplayGain);
         if (string.IsNullOrEmpty(mode)) return;
         SetReplayGainPreampRow.Opacity = mode == "off" ? 0.4 : 1;
-        QueueSave("replaygain_mode", mode);
+        QueueSave("replaygain_mode", mode, configure: true);
     }
 
     private void SetReplayGainPreamp_Changed(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_settingsPopulating) return;
         SetReplayGainPreampText.Text = $"{e.NewValue:0.0} dB";
-        QueueSave("replaygain_preamp", e.NewValue);
+        QueueSave("replaygain_preamp", e.NewValue, configure: true);
     }
 
     private void SetStrictBitPerfect_Toggled(object sender, RoutedEventArgs e)

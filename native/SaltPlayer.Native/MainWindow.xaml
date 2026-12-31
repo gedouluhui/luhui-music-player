@@ -212,7 +212,8 @@
                                     <DataTemplate x:DataType="models:PlaylistInfo">
                                         <Button Style="{StaticResource NavPlaylistButtonStyle}"
                                                 Click="PlaylistNav_Click"
-                                                RightTapped="PlaylistNav_RightTapped">
+                                                RightTapped="PlaylistNav_RightTapped"
+                                                ContextRequested="PlaylistNav_ContextRequested">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="Auto" />
@@ -991,7 +992,7 @@
                                             <TextBlock x:Name="SetRateText" Text="1.00×" Style="{StaticResource CaptionText}" />
                                         </StackPanel>
                                         <Slider x:Name="SetRate" Grid.Column="1" Width="200" Style="{StaticResource SettingSliderStyle}"
-                                                Minimum="0.5" Maximum="2" StepFrequency="0.05" ValueChanged="SetRate_Changed" />
+                                                Minimum="0.5" Maximum="4" StepFrequency="0.05" ValueChanged="SetRate_Changed" />
                                     </Grid>
                                 </StackPanel>
                             </Border>
@@ -1049,7 +1050,7 @@
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel VerticalAlignment="Center" Spacing="2">
                                             <TextBlock Text="ReplayGain" Style="{StaticResource TitleText}" />
-                                            <TextBlock Text="按曲轨或专辑标签统一响度 · 下一首生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap" />
+                                            <TextBlock Text="按曲轨或专辑标签统一响度 · 即时生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <ComboBox x:Name="SetReplayGain" Grid.Column="1" Width="150" Height="34" FontSize="12.5"
                                                   CornerRadius="10" SelectionChanged="SetReplayGain_Changed">

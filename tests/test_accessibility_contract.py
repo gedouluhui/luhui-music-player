@@ -46,6 +46,13 @@ class TestAccessibilityContract(unittest.TestCase):
         self.assertIn("SmartPlaylistNav_ContextRequested", code)
         self.assertIn("OpenSmartPlaylistMenu", code)
 
+    def test_playlist_actions_are_keyboard_reachable(self):
+        xaml = XAML.read_text(encoding="utf-8")
+        code = (XAML.parent / "MainWindow.xaml.cs").read_text(encoding="utf-8")
+        self.assertIn("ContextRequested=\"PlaylistNav_ContextRequested\"", xaml)
+        self.assertIn("PlaylistNav_ContextRequested", code)
+        self.assertIn("OpenPlaylistMenu(PlaylistInfo playlist, FrameworkElement anchor, Point? position = null)", code)
+
     def test_custom_controls_restore_system_focus_visuals(self):
         app = (XAML.parent / "App.xaml").read_text(encoding="utf-8")
         self.assertGreaterEqual(app.count('Property="UseSystemFocusVisuals" Value="True"'), 3)

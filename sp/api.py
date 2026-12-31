@@ -73,7 +73,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "window": {"w": 1320, "h": 830, "x": None, "y": None, "maximized": False},
     "last_track": None,
     "last_position": 0.0,
-    "last_view": "library/songs",
+    "last_view": "songs",
     # ---- 无缝衔接 / 交叉淡化（浏览器内核那条双元素链路；原生引擎换曲仍重开一条流）
     #   gapless=False 时待机元素不再预载；crossfade_sec=0 只做 80 ms 防爆音衔接。
     "gapless": True,
@@ -288,6 +288,13 @@ def _clean_setting(key: str, default: Any, value: Any) -> Any:
         allowed = _SETTINGS_ENUMS.get(key)
         if allowed is not None and value not in allowed:
             return default
+        if key == "last_view" and value.startswith("library/"):
+            # 早期默认值是 legacy 路径 library/songs；它会让网页首屏哈希落在
+            # 未注册的 #/library/songs（标题与侧栏高亮都错位）。统一迁回视图名。
+            tail = value.split("/", 1)[1]
+            if tail in ("songs", "albums", "artists", "folders", "genres",
+                        "favorites", "history", "radio", "home", "settings"):
+                value = tail
         return value[:512]
     if isinstance(default, list):
         if key == "eq_gains":
@@ -362,7 +369,9 @@ def save_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
 # ------------------------------------------------------------------ helpers
 
 def _like(s: str) -> str:
-    return "%" + re.sub(r"[%_]", r"\\\g<0>", s or "") + "%"
+    # ESCAPE '\' 下反斜杠本身也是转义符：不把用户输入里的 \ 一起转义，
+    # 搜 `a\` 会变成悬空转义、搜 `\%` 会当成字面 % 而不是反斜杠+通配。
+    return "%" + re.sub(r"[\\%_]", r"\\\g<0>", s or "") + "%"
 
 
 def _truthy(v: Any) -> bool:
@@ -784,6 +793,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "cursor_stale"}, 409)
         except _CursorError:
             return self._json({"ok": False, "error": "invalid_cursor"}, 400)
+        except (ValueError, IndexError):
+            return self._json({"error": "invalid request"}, 400)
         except Exception:
             # 详情只进本地 stderr 日志；响应里不回异常文本（可能带绝对路径/内部状态）。
             import traceback
@@ -1081,7 +1092,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "歌单名称为空或已存在"}, 409)
             return self._json({"ok": True, "id": pid, "items": db.list_playlists()})
         if path == "/api/playlists/rename":
-            db.rename_playlist(int(body["id"]), body.get("name") or "")
+            try:
+                db.rename_playlist(int(body["id"]), body.get("name") or "")
+            except (KeyError, TypeError, ValueError) as exc:
+                return self._json({"ok": False, "error": str(exc)},
+                                  409 if "已存在" in str(exc) else 400)
             return self._json({"ok": True})
         if path == "/api/playlists/reorder":
             raw = body.get("ids")
@@ -1152,6 +1167,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "payload too large", "limit": MAX_BODY_BYTES}, 413)
         except BrokenPipeError:
             pass
+        except (KeyError, TypeError, ValueError):
+            return self._json({"error": "invalid request"}, 400)
         except Exception:
             import traceback
             traceback.print_exc()
@@ -1849,8 +1866,10 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isfile(t["path"]):
                 return {"ok": False, "error": "文件不在：" + t["path"]}
             of = self._native_out_format()
-            eng.configure(rate=of["rate"],
-                          **self._native_dsp(s, self._replaygain_db(s, t)))
+            # DSP（音量/EQ/淡入等）先按共享率配好；ReplayGain 是逐曲的，随 play 一起传入：
+            # 若在这里就改成新曲增益，下面旧曲交叉淡化尾巴（旧 DSP 处理）会被错套新增益。
+            rg_db = self._replaygain_db(s, t)
+            eng.configure(rate=of["rate"], **self._native_dsp(s))
             # speed 必须过服务端那把夹取（sp/playback.clamp_rate，和小窗外推同一把）：
             # 前端 applySettings 的 clamp 只管**元素**和**界面**，原生档出声的是这条 ffmpeg 流，
             # 以前这里直接把 settings.rate 原样递进去 —— 绕过界面塞 9 就真跑 9 倍，
@@ -1876,6 +1895,7 @@ class Handler(BaseHTTPRequestHandler):
                          strict_bit_perfect=bool(s.get("audio_strict_bit_perfect", True)),
                          crossfade_sec=float(s.get("crossfade_sec") or 0.0),
                          use_prefetch=bool(s.get("gapless", True) or s.get("crossfade_sec")),
+                         replaygain_db=rg_db,
                          **sf)
             if r.get("ok") is False:
                 # 「点了播放没声音」必须留下一条可查的原因。以前这条错误只回到前端，
@@ -1905,7 +1925,21 @@ class Handler(BaseHTTPRequestHandler):
             eng.seek(float(body.get("pos", 0) or 0.0)); return {"ok": True, **eng.state()}
         if action == "configure":
             of = self._native_out_format()
-            eng.configure(rate=of["rate"], **self._native_dsp(s))
+            # 正在出声的设备率才是 EQ / 淡入帧数该用的率：独占跟随源时设备可能是 44.1k，
+            # 而 of["rate"] 是共享混音率（常见 96k）；拿错率重算 EQ 会把 1 kHz 段搬到 2.18 kHz。
+            cur_state = eng.state() or {}
+            cur_rate = int(cur_state.get("rate") or of["rate"])
+            # ReplayGain 是逐曲量：设置里切模式/预增益后，正在播的这首也要当场换增益。
+            rg = 0.0
+            cur_path = str(cur_state.get("path") or "")
+            if cur_path:
+                row = db.query_one("SELECT * FROM tracks WHERE path = ?", (cur_path,))
+                if row is None:
+                    row = db.query_one(
+                        "SELECT * FROM tracks WHERE lower(path) = lower(?) LIMIT 1", (cur_path,))
+                if row is not None:
+                    rg = self._replaygain_db(s, dict(row))
+            eng.configure(rate=cur_rate, **self._native_dsp(s, rg))
             # 同上：configure 改的是 DSP（响度/音量/声像/淡入/均衡曲线），音质面板那行正好要报
             # 这些（响度均衡开、格式、倍速）。带 state 回来，前端就不用为「动了一个开关」再发 GET。
             return {"ok": True, **eng.state()}

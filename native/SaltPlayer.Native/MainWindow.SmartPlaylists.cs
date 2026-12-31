@@ -144,12 +144,13 @@ public partial class MainWindow
         if (_smartCatalog is null || _smartPlaylistId <= 0) return false;
         try
         {
+            var term = SearchBox.Text.Trim();
             await _smartCatalog.LoadFirstPageUrlAsync(SmartCatalogPath(_smartPlaylistId)).ConfigureAwait(true);
-            if (_viewMode != "smart_playlist") return false;
+            // 键入期间多个首屏请求排队时，旧词的响应不能盖掉新词的结果。
+            if (_viewMode != "smart_playlist" || term != SearchBox.Text.Trim()) return false;
             _base = _smartCatalog.Items.ToList();
             foreach (var track in _base) PrepareTrack(track);
             TrackList.ItemsSource = _smartCatalog.Items;
-            ViewSub.Text = $"{_subPrefix}{_smartCatalog.Total:N0} 首";
             RefreshTracks();
             return true;
         }
@@ -172,7 +173,6 @@ public partial class MainWindow
             foreach (var track in added) PrepareTrack(track);
             _base.AddRange(added);
             RefreshTracks();
-            ViewSub.Text = $"{_subPrefix}{_smartCatalog.Total:N0} 首";
             return true;
         }
         catch (Exception ex)

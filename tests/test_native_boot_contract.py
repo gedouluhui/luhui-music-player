@@ -117,6 +117,52 @@ class TestNativeBootContract(unittest.TestCase):
         self.assertIn("A-Z jump mismatch", block)
         self.assertIn("_view.Any(t => !_azTracks.Contains(t))", block)
 
+    def test_song_catalog_assigns_visible_row_numbers_and_clear_search_subtitle(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("private async Task<bool> RefreshSongCatalogAsync")
+        end = source.index("private async Task<bool> EnsureSongCatalogCompleteAsync", start)
+        block = source[start:end]
+        self.assertIn("track.RowNumber = ++number;", block)
+        self.assertIn("added[i].RowNumber = before + i + 1;", block)
+        self.assertIn("SearchSubtitle(_view.Count, _catalog.Total)", block)
+        self.assertIn("0 / 0 首", source)  # comment documents the old bug, not emitted text
+        self.assertIn('$"{_subPrefix}{total:N0} 首 · 搜索“{term}”"', source)
+
+    def test_sidebar_selection_follows_detail_views(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("private void SetViewMode(string mode)")
+        end = source.index("private void ResetAzState", start)
+        block = source[start:end]
+        for pair in ('case "album": SetNavChecked("albums")',
+                     'case "artist": SetNavChecked("artists")',
+                     'case "folder": SetNavChecked("folders")',
+                     'case "genre": SetNavChecked("genres")'):
+            self.assertIn(pair, block)
+        self.assertIn("ClearNavChecks();", block)
+        self.assertIn("private void ClearNavChecks()", source)
+
+    def test_back_targets_return_to_origin_view(self):
+        source = CODE.read_text(encoding="utf-8")
+        self.assertIn('_backTarget = _activeNav is "home" or "albums" ? _activeNav : "albums";', source)
+        self.assertIn('_backTarget = _activeNav is "home" or "artists" ? _activeNav : "artists";', source)
+
+    def test_smart_playlist_search_uses_server_results_without_double_count(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("if (_viewMode == \"smart_playlist\")")
+        end = source.index("if (_viewMode == \"songs\" && !_azMode && _catalog is not null)", start)
+        block = source[start:end]
+        self.assertNotIn("_base.Where", block)
+        self.assertIn("TrackList.ItemsSource = _smartCatalog.Items;", block)
+        self.assertIn('$"{_subPrefix}{smartTotal:N0} 首 · 搜索“{smartTerm}”"', block)
+        self.assertNotIn('filtered.Count:N0} / {_smartCatalog?.Total:N0} 首', block)
+
+    def test_replaygain_changes_apply_while_playing(self):
+        source = CODE.read_text(encoding="utf-8")
+        self.assertIn('QueueSave("replaygain_mode", mode, configure: true);', source)
+        self.assertIn('QueueSave("replaygain_preamp", e.NewValue, configure: true);', source)
+        xaml = (CODE.parent / "MainWindow.xaml").read_text(encoding="utf-8")
+        self.assertIn("按曲轨或专辑标签统一响度 · 即时生效", xaml)
+
 
 if __name__ == "__main__":
     unittest.main()

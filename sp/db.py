@@ -714,7 +714,15 @@ def create_playlist(name: str) -> int:
 
 
 def rename_playlist(pid: int, name: str) -> None:
-    write("UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?", (name.strip(), time.time(), pid))
+    pid = int(pid)
+    name = (name or "").strip()[:80]
+    if not name:
+        raise ValueError("歌单名称不能为空")
+    if query_one("SELECT id FROM playlists WHERE id = ?", (pid,)) is None:
+        raise ValueError("歌单不存在")
+    if query_one("SELECT id FROM playlists WHERE name = ? AND id <> ?", (name, pid)):
+        raise ValueError("歌单名称已存在")
+    write("UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?", (name, time.time(), pid))
 
 
 def delete_playlist(pid: int) -> None:

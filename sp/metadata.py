@@ -44,6 +44,20 @@ def cover_cache_dir() -> Path:
     return d
 
 
+def _touch_cache_hit(path: Path) -> None:
+    """命中派生封面时刷新 mtime（最多每小时一次），让配额回收按真实访问热度淘汰。
+
+    读文件不会改 mtime；旧版只按创建时间淘汰，常听的歌的封面只要建得早也会先被删，
+    下次再花一次 Pillow 解码重建。每次请求都 utime 又太多，按小时节流。
+    """
+    try:
+        st = path.stat()
+        if time.time() - st.st_mtime > 3600:
+            os.utime(path, None)
+    except OSError:
+        pass
+
+
 # 封面派生图只增不减：v96_/v240_/v640_ 各尺寸 + gen_ 色块，扫几万首就能堆到
 # 好几个 GB，而且永远没人回收。500 MiB 对普通曲库绰绰有余；超了就按 mtime
 # 从旧到新淘汰（最近播放/浏览过的封面会保持热）。
@@ -189,6 +203,7 @@ def text_art_png(title: str, album: str = "", artist: str = "", px: int = 240) -
     key = hashlib.sha1(f"art3|{px}|{album}|{artist}|{title}".encode("utf-8", "ignore")).hexdigest()[:24]
     out = cover_cache_dir() / f"gen_{key}.png"
     if out.is_file():
+        _touch_cache_hit(out)
         return str(out)
     try:
         from PIL import Image, ImageDraw
@@ -256,6 +271,7 @@ def cover_variant(src: str, variant: str = "art") -> tuple:
     key = hashlib.sha1(f"{os.path.abspath(src)}|{mtime}|{w0}|{size}".encode("utf-8", "ignore")).hexdigest()[:28]
     out = cover_cache_dir() / f"v{size}_{key}.img"
     if out.is_file() and out.stat().st_size > 0:
+        _touch_cache_hit(out)
         return str(out), _mime_of(str(out))
     try:
         from PIL import Image

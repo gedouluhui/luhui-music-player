@@ -46,6 +46,13 @@ class TestSettingsHygiene(unittest.TestCase):
         self.assertEqual(s["window"]["x"], 10)
         self.assertNotIn("unknown", s)
 
+    def test_legacy_last_view_is_normalized(self):
+        self.assertEqual(api.DEFAULT_SETTINGS["last_view"], "songs")
+        path = Path(self.tmp.name) / "settings.json"
+        path.write_text('{"last_view": "library/albums"}', encoding="utf-8")
+        self.assertEqual(api.load_settings()["last_view"], "albums")
+        self.assertEqual(api.save_settings({"last_view": "library/songs"})["last_view"], "songs")
+
     def test_save_validates_patch_and_roundtrips(self):
         s = api.save_settings({"volume": 2.5, "eq_gains": [3.0] * 10,
                                "window": {"w": 1200, "x": 5}, "rate": "fast"})

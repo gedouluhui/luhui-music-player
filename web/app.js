@@ -1287,7 +1287,9 @@ function markActiveNav() {
    路由
    ========================================================================== */
 function route(hash, pushHistory = true) {
-  const target = hash || '#/home';
+  // 旧版 last_view / 书签可能是 #/library/songs；先归一成已注册的视图路由，
+  // 否则会落到未注册的 view=library（标题退化成应用名、侧栏无高亮）。
+  const target = (hash || '#/home').replace(/^#\/library\//, '#/');
   const raw = target.replace(/^#\/?/, '');
   const [pathPart, queryPart] = raw.split('?');
   const seg = pathPart.split('/').filter(Boolean);
@@ -1413,6 +1415,26 @@ async function _renderOnce() {
     v.appendChild(box);
     toast('页面加载失败：' + e.message, 'err');
   }
+}
+
+/* 列表行点击/回车：分页列表只加载了前几页，但队列应是当前筛选/排序下的完整目录。
+   与「播放全部」共用同一条 fetchAllTracks；取整串失败时退回已加载列表，不让点击无反应。 */
+async function playRowFrom(list, t, opts = {}) {
+  let target = list;
+  let idx = list.indexOf(t);
+  if (opts && typeof opts.fetchAll === 'function' && typeof opts.total === 'number'
+      && opts.total > list.length) {
+    try {
+      const all = await opts.fetchAll();
+      if (all && all.length) {
+        const i = all.findIndex(x => x.id === t.id);
+        if (i >= 0) { target = all; idx = i; }
+      }
+    } catch (e) {
+      toast('取完整列表失败：' + (e && e.message ? e.message : e), 'err');
+    }
+  }
+  playFrom(target, idx);
 }
 
 /* -------------------------------------------------------------- 列表渲染 */
@@ -1548,7 +1570,7 @@ function trackRow(t, idx, list, opts = {}) {
     if (e.target !== row) return;   // 行内按钮的键事件不重复触发整行动作
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault(); e.stopPropagation();          // 别让全局空格再 toggle 一次
-      playFrom(list, list.indexOf(t));
+      playRowFrom(list, t, opts);
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const down = e.key === 'ArrowDown';
       const sib = down ? row.nextElementSibling : row.previousElementSibling;
@@ -1595,9 +1617,9 @@ function trackRow(t, idx, list, opts = {}) {
     <button class="icon-btn tiny fav ${t.favorite ? 'on' : ''}" tabindex="-1" title="${t.favorite ? '取消喜欢' : '喜欢'}" aria-label="${t.favorite ? '取消喜欢' : '喜欢'}" aria-pressed="${t.favorite ? 'true' : 'false'}">${icon('heart', t.favorite ? 'fill' : '')}</button>`;
   row.addEventListener('click', e => {
     if (e.target.closest('.fav')) { toggleFav(t); return; }
-    playFrom(list, list.indexOf(t));
+    playRowFrom(list, t, opts);
   });
-  row.addEventListener('dblclick', () => playFrom(list, list.indexOf(t)));
+  row.addEventListener('dblclick', () => playRowFrom(list, t, opts));
   row.addEventListener('contextmenu', e => trackMenu(e, t, list));
   return row;
 }
@@ -1828,12 +1850,13 @@ async function pagedTracks(container, url, emptyMsg, opts = {}) {
   const first = await page(0);
   const items = first.items || [];
   const total = typeof first.total === 'number' ? first.total : items.length;
-  renderTracks(container, items, { ...opts, empty: emptyMsg });
-  if (items.length) setupPaging(container, page, items, total, opts);
-  return {
-    items, total,
-    fetchAll: () => fetchAllTracks(url),
-  };
+  const fetchAll = () => fetchAllTracks(url);
+  // 行点击也要拿到「整条目录」：分页只省渲染，不该让队列在已加载页尾部莫名截断。
+  // fetchAll/total 放进同一份 opts，后续分页追加出来的行也带得上。
+  const rowOpts = { ...opts, empty: emptyMsg, fetchAll, total };
+  renderTracks(container, items, rowOpts);
+  if (items.length) setupPaging(container, page, items, total, rowOpts);
+  return { items, total, fetchAll };
 }
 
 /* -------------------------------------------------------------- 各视图 */

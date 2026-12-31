@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import collections
 import functools
+import math
 import os
 import queue
 import subprocess
@@ -447,6 +448,7 @@ class NativeEngine:
         self._agc_peak = 0.0
         self._target_peak = 0.95
         self._fade_in_frames = 0
+        self._fade_in_total = 0
         # 切歌「电流声」的解药：上一首被 Stop 截在非零样本、下一首在 priming 静音后硬跳到
         # 非零首样本，两处阶跃都会通过音响放出一声爆音。起播头强制铺一段极短淡入（不依赖
         # 用户那个可听淡入偏好），放流前再从最后一帧线性收到 0。_last_out 是「最近一拍真正
@@ -771,11 +773,16 @@ class NativeEngine:
                 g = min(8.0, self._target_peak / self._agc_peak)
                 x = x * g
         x = x * self._gain
-        # 淡入：起播头 fade_in_frames 帧线性爬升
+        # 淡入：起播头 total 帧线性爬升。斜坡必须按「已走完多少 / 总长」推进，
+        # 不能每块都从 0 重新爬到 1——块长约 10–23ms，超过一拍的淡入会被切成
+        # 一串锯齿，每个设备周期开头都掉回静音（听感是规律的噗噗声）。
         if self._fade_in_frames > 0:
             self._internal_fade_used = True
+            total = max(int(self._fade_in_total), int(self._fade_in_frames))
             n = min(self._fade_in_frames, x.shape[0])
-            ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, None]
+            done = total - self._fade_in_frames
+            ramp = ((done + np.arange(1, n + 1, dtype=np.float32))
+                    / np.float32(max(1, total)))[:, None]
             x = x.copy()
             x[:n] *= ramp
             self._fade_in_frames -= n
@@ -1170,8 +1177,9 @@ class NativeEngine:
                 device_index=self._device_index, exclusive=False, speed=speed,
                 shared_device_index=shared_idx, source_bits=source_bits,
                 source_rate=source_rate, source_ch=source_ch,
+                source_peak=self._source_tp if self._source_tp > 0 else None,
                 strict_bit_perfect=strict, crossfade_sec=crossfade,
-                use_prefetch=False,
+                use_prefetch=False, replaygain_db=self._rg_gain_db,
             )
             if result.get("ok") is not False:
                 with self._lock:
@@ -1216,6 +1224,14 @@ class NativeEngine:
         if strict_bit_perfect:
             return 0
         return int(ANTI_CLICK_SECONDS * max(1, int(rate)))
+
+    def _fade_frames_for(self, rate: int, strict_bit_perfect: bool) -> int:
+        """按**实际输出率**算起播淡入帧数。configure 时只知道共享混音率，独占协商
+        后的真实设备率可能不同（例如 44.1k 源在 96k 混音设备上走独占），所以起播时
+        必须按 ex_rate 重算，而不是沿用 configure 算好的帧数。"""
+        r = max(1, int(rate or self._rate or 44100))
+        return max(int(self._fade_in_sec * r),
+                   self._anti_click_frames(r, strict_bit_perfect))
 
     def _note_generated_silence(self) -> None:
         with self._lock:
@@ -1825,23 +1841,40 @@ class NativeEngine:
                 # 抖不抖是开流时算进 _ex_params 的，中途换会让同一首歌前后两段用两套量化。
                 self._dither_enabled = bool(dither)
             if speakers is not None:
-                self._speakers = bool(speakers)
-                # 开关翻面时清一次滤波器/延时线：不清会把上一档的尾巴（13 个样本）
-                # 带进新一档，听感上是一次极短的咔哒；清掉是确定性的从零开始。
-                self._cf_zi = None
-                self._cf_hist = None
+                want_speakers = bool(speakers)
+                if want_speakers != self._speakers:
+                    self._speakers = want_speakers
+                    # 开关翻面时清一次滤波器/延时线：不清会把上一档的尾巴（13 个样本）
+                    # 带进新一档，听感上是一次极短的咔哒；清掉是确定性的从零开始。
+                    # 值没变时清状态就不对了：调音量/平衡也会带 speakers 参数进来，
+                    # 每次都清会把交叉馈电的延时线反复归零，冒出周期性的小毛刺。
+                    self._cf_zi = None
+                    self._cf_hist = None
             if speakers_amount is not None:
                 self._speakers_amount = float(max(0.0, min(1.0, speakers_amount)))
             if gains_db is not None and rate:
-                self._sos = _sos_eq(list(gains_db), rate)
-                self._sos_state = None
-                self._sos_rate = int(rate)
-                # 只在真的重算过 sos 之后才改这份回显：gains_db 有值但 rate 缺（那就不重算）时，
-                # 回显必须留在旧值上，否则 state() 会报一条引擎里其实没配上的曲线。
-                self._gains_db = [float(x) for x in list(gains_db)[:10]]
-                self._eq_applied = True
+                want_gains = [float(x) for x in list(gains_db)[:10]]
+                want_rate = int(rate)
+                # 同一份曲线+同一输出率不必重算：configure 被音量/平衡等每次改动调用，
+                # 无条件重建并把 _sos_state 置 None 会把正在滤波的十段双二阶清零，
+                # 听感是拖动音量时 EQ 输出偶发轻微跳变。
+                if (want_gains != self._gains_db or want_rate != self._sos_rate
+                        or not self._eq_applied):
+                    self._sos = _sos_eq(want_gains, want_rate)
+                    self._sos_state = None
+                    self._sos_rate = want_rate
+                    # 只在真的重算过 sos 之后才改这份回显：gains_db 有值但 rate 缺（那就不重算）时，
+                    # 回显必须留在旧值上，否则 state() 会报一条引擎里其实没配上的曲线。
+                    self._gains_db = want_gains
+                    self._eq_applied = True
             self._fade_in_sec = float(max(0.0, fade_in_sec or 0.0))
-            self._fade_in_frames = int(self._fade_in_sec * (rate or self._rate))
+            if self._ended or not self._path:
+                # 仅在没有歌在播/暂停时预置下一段的淡入帧数；播放中调音量/EQ 也会走
+                # configure，若此时重算会把正在播的歌从当前位置重新淡入一遍（用户设了
+                # 2 秒淡入时，拖一下音量条就听到声音掉下去再爬回来）。
+                fade_frames = int(self._fade_in_sec * (rate or self._rate))
+                self._fade_in_frames = fade_frames
+                self._fade_in_total = fade_frames
 
     def _rebuild_eq_for_rate(self, rate: int) -> None:
         """独占协商可能改变输出率；EQ 必须按真正送入设备的率重新设计。"""
@@ -1944,8 +1977,13 @@ class NativeEngine:
              source_bits: int = 0, source_rate: int = 0,
              source_ch: int = 0, source_peak: Optional[float] = None,
              strict_bit_perfect: bool = False, crossfade_sec: float = 0.0,
-             use_prefetch: bool = True) -> Dict[str, Any]:
+             use_prefetch: bool = True, replaygain_db: Optional[float] = None) -> Dict[str, Any]:
         note = ""
+        pos = float(pos or 0.0)
+        if not math.isfinite(pos) or pos < 0.0:
+            pos = 0.0
+        if duration and duration > 0:
+            pos = min(pos, float(duration))
         _trace("play-enter", file=os.path.basename(path), pos=float(pos),
                req_rate=rate, exclusive=exclusive, ex_req=exclusive_rate,
                follow=exclusive_follow_source, gen=self._gen,
@@ -2057,12 +2095,11 @@ class NativeEngine:
             self._cf_zi = None; self._cf_hist = None   # 新一段从零起，不把上一首的尾巴带进来
             self._internal_fade_used = crossfilled > 0
             self._strict_bit_perfect = bool(strict_bit_perfect)
-            # 防爆音淡入地板：configure 刚按用户偏好（常为 0）设过 _fade_in_frames，这里再
-            # 兜一段极短爬升，免得 priming 静音结束后第一帧硬跳到非零样本放出一声爆音。
-            # 取较大值 ⇒ 用户开了更长的可听淡入时仍以用户为准。
-            self._fade_in_frames = max(
-                self._fade_in_frames,
-                self._anti_click_frames(ex_rate, self._strict_bit_perfect))
+            # 淡入按**实际设备率**重算：configure 只知道共享混音率，独占协商后可能是
+            # 44.1k，而混音率 96k；沿用旧帧数会让用户设的 1.0s 淡入变成 2.18s。
+            # 同时兜一段极短防爆音地板（strict 逐位时为 0），保证不产生首样本阶跃。
+            self._fade_in_frames = self._fade_frames_for(ex_rate, self._strict_bit_perfect)
+            self._fade_in_total = self._fade_in_frames
             if reuse and prefill is None:
                 # 流不重开：让泵/回调在下一拍先把上一首的尾巴收到 0。这里**不许清**
                 # _last_out/_last_tail —— 淡出要从那一帧/那段波形起收，清了就变成
@@ -2098,6 +2135,10 @@ class NativeEngine:
             # 限幅器只在共享档开：独占档若也走它，bit-perfect 那句就成了假话。
             self._lim_on = (self._mode == "shared")
             self._lim = None          # 新一段从「没压过」起算，不把上一首的 GR 带进来
+            if replaygain_db is not None:
+                # 新曲 ReplayGain 在此刻才换：上面处理旧曲交叉淡化尾巴时用的仍是
+                # 上一首自己的增益；到这里开始，新曲头部才按新增益算。
+                self._rg_gain_db = float(max(-24.0, min(24.0, float(replaygain_db))))
             if prefill is not None:
                 if crossfilled > 0 and old_cross is not None:
                     # 新头部按新曲参数处理，再与旧尾段等功率混合；整段标记为已处理，
@@ -2189,7 +2230,9 @@ class NativeEngine:
                                           exclusive=False, speed=speed,
                                           shared_device_index=shared_idx,
                                           source_bits=source_bits, source_rate=source_rate,
-                                          source_ch=source_ch)
+                                          source_ch=source_ch,
+                                          source_peak=self._source_tp if self._source_tp > 0 else None,
+                                          replaygain_db=self._rg_gain_db)
                             if r.get("ok") is not False:
                                 with self._lock:
                                     self._native_note = fb
@@ -2257,7 +2300,10 @@ class NativeEngine:
 
     @_serialized_control
     def seek(self, pos: float) -> None:
-        _trace("seek-enter", pos=float(pos), gen=self._gen,
+        pos = float(pos or 0.0)
+        if not math.isfinite(pos) or pos < 0.0:
+            pos = 0.0
+        _trace("seek-enter", pos=pos, gen=self._gen,
                ended=self._ended, paused=self._paused,
                file=os.path.basename(self._path or "") or "-")
         with self._lock:
@@ -2268,6 +2314,8 @@ class NativeEngine:
                 _trace("seek-IGNORED", pos=float(pos), path=bool(self._path),
                        ended=self._ended)
                 return
+            if self._duration and self._duration > 0:
+                pos = min(pos, float(self._duration))
             self._base_pos = float(pos)
             self._consumed = 0
             self._chunks.clear(); self._frames_avail = 0
@@ -2316,10 +2364,13 @@ class NativeEngine:
             # 闸门要一直盖到首块有货为止。
             self._arm_priming()
             rate, ch, path = self._rate, self._ch, self._path
-            # seek 后同样是「priming 静音 → 新位置首样本」的阶跃，兜一段淡入地板防爆音。
-            self._fade_in_frames = max(
-                self._fade_in_frames,
-                self._anti_click_frames(rate, self._strict_bit_perfect))
+            # 回到曲首可重放完整用户淡入；中途 seek 只兜防爆音地板，不把用户设的
+            # 3 秒淡入强加到曲中间。帧数按实际输出率算。
+            fade_frames = (self._fade_frames_for(rate, self._strict_bit_perfect)
+                           if pos <= 0.05
+                           else self._anti_click_frames(rate, self._strict_bit_perfect))
+            self._fade_in_frames = fade_frames
+            self._fade_in_total = fade_frames
         self._reader = threading.Thread(target=self._reader_loop,
                                         args=(path, pos, rate, ch, self._speed, gen),
                                         daemon=True, name="salt-native-decode")

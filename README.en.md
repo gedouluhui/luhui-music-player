@@ -24,7 +24,7 @@ no scraping, no accounts, no DRM.
   SQLite, and playback through the non-native engine.
 - **WASAPI output.** Shared or exclusive; exclusive bypasses the system mixer and can follow the source
   sample rate for bit-perfect output. TPDF dither only when a 24-bit source lands in a 16-bit container.
-- **DSP**: 10-band EQ, ReplayGain, loudness normalisation, balance, fade-in, 0.5–2× speed.
+- **DSP**: 10-band EQ, ReplayGain, loudness normalisation, balance, fade-in, 0.5–4× speed.
 - **Gapless and crossfade**: native next-track prefetch and 0–20 second equal-power transitions.
 - **Library**: incremental scan, album/artist/folder/genre, A–Z jump, search, favourites, playlists, queue.
 - **Smart playlists**: live rule-based queries with text, numeric and favourite conditions, previews, and no arbitrary SQL.

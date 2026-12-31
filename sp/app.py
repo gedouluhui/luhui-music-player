@@ -1095,9 +1095,9 @@ def run_server_only(print_url: bool = True, port: Optional[int] = None) -> int:
         # background. This moves the one-time SciPy/NumPy load off the first
         # play click without delaying the port handshake or opening a device.
         threading.Thread(target=warm_audio_stack, name="audio-warm", daemon=True).start()
-    api.WINDOW_HOOKS.update({k: (lambda *a, **k: {"ok": False})
-                             for k in ("focus", "show", "theme", "about", "quit", "mini")})
-    # 浏览器/无头模式没有原生药丸：让 GET /api/mini/state 明确回「这条通道不存在」。
+    # 浏览器/无头模式没有窗口钩子：不要塞占位 lambda。它们会让 _window_hook 回报
+    # native=True，bootstrap 于是把网页标成「App 模式」（关于按钮与拖放提示都跟着错）。
+    # 缺钩子时 _window_hook 自己就回 {ok:False, native:False}。
     api.WINDOW_HOOKS.pop("mini_state", None)
     if print_url:
         print(url, flush=True)

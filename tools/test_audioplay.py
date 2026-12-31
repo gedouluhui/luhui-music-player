@@ -1504,7 +1504,7 @@ def _arm(e, rate=44100, ch=2, paused=False, ended=False, eof=False, priming=Fals
         e._sos_rate = 0
         e._eq_applied = False
         e._loudness = False
-        e._fade_in_frames, e._fade_in_sec = 0, 0.0
+        e._fade_in_frames, e._fade_in_total, e._fade_in_sec = 0, 0, 0.0
         e._internal_fade_used = False
         e._strict_bit_perfect = False
         e._speakers, e._speakers_amount = False, 0.35

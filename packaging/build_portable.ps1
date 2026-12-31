@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.2.5",
+    [string]$Version = "1.3.0",
     [Parameter(Mandatory = $true)]
     [string]$PythonDir,
     [string]$OutputRoot = "dist",

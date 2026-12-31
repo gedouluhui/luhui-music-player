@@ -63,6 +63,17 @@ python -m unittest discover -s tests -p "test_settings_hygiene.py" -v
 
 损坏的 `settings.json`（非对象 JSON、错误类型、越界值、不足 10 项的 `eq_gains`）必须回退默认值或逐字段收敛，合法窗口位置保持不变。
 
+## 1.3.0 音频与交互回归
+
+```bash
+python -m unittest discover -s tests -p "test_audio_quality_regressions.py" -v
+python -m unittest discover -s tests -p "test_web_queue.py" -v
+python -m unittest discover -s tests -p "test_cache_hygiene.py" -v
+python -m unittest discover -s tests -p "test_playlist_edges.py" -v
+```
+
+锁住：多块淡入单调连续且按实际输出率换算；播放中 `configure` 不重启淡入、不重置 EQ/交叉馈电状态；`configure` 用当前输出率并给当前曲目重算 ReplayGain；`play` 把 ReplayGain 交给起播而不是提前改引擎；网页分页行点击先 `fetchAll` 再按 id 定位队列；封面缓存命中刷新 mtime；歌单重命名冲突 409/空名 400；`LIKE` 反斜杠转义。
+
 ## 验收纪律
 
 - 新行为先写失败测试，再实现。
