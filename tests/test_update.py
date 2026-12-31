@@ -79,7 +79,8 @@ def _portable_zip(folder: Path, marker: bytes = b"new") -> Path:
         "LuHuiMusic.deps.json": b"{}", "LuHuiMusic.runtimeconfig.json": b"{}",
         "LICENSE": b"license", "THIRD_PARTY_NOTICES.md": b"notices",
         "backend/salt_player.py": b"pass", "backend/sp/api.py": b"pass",
-        "backend/sp/audioplay.py": b"pass", "backend/web/index.html": b"html",
+        "backend/sp/audioplay.py": b"pass", "backend/sp/bin/salt_audio.dll": b"rust",
+        "backend/web/index.html": b"html",
         "backend/python/python.exe": b"python", "backend/python/python312._pth": b"import site",
         "backend/requirements.lock": b"numpy==1",
     }

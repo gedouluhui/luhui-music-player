@@ -2,6 +2,7 @@
 native/SaltPlayer.Native/bin/
 native/SaltPlayer.Native/obj/
 native/dist/
+native/salt-audio/target/
 dist/
 dist-*/
 build/

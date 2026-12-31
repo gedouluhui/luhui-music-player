@@ -2,6 +2,20 @@
 
 所有显著变更记录在此。版本遵循 SemVer。
 
+## [1.4.0] - 2026-12-31
+
+### Rust 音频核心
+
+- 新增 `native/salt-audio/`（Rust 1.101，零第三方依赖，~260 KB `salt_audio.dll`），把实时链路三段最吃 CPU 的逻辑迁到原生代码：
+  - **DSP 块链**（`salt_dsp_process_block`）：下混余量 → 十段 RBJ 双二阶均衡（DF2T 级联，立体声快路径）→ 等功率声像 → 虚拟扬声器交叉馈电 → ReplayGain → 响度 AGC → 音量 → 跨块淡入 → 限幅/裁切；
+  - **真峰值前视限幅器**（`salt_limiter_*`）：Catmull-Rom 4× 真峰、5 ms 前视、linked 声道、0.6 ms/120 ms 平滑、冷段落逐位直通、NaN/Inf 净化；
+  - **整型容器打包**（`salt_pack_pcm_f64`）：16 位与 24-in-32、ties-to-even 舍入、非对称边界、TPDF 抖动（xoshiro256** 线程局部 RNG）。
+- 实测 96 kHz / 480 帧块：整链（4 段 EQ + 交叉馈电 + RG + 声像 + 限幅）约 38 µs（Python 参考约 160 µs，~4.2×）；限幅器热信号约 19 µs（参考约 485 µs，~25×）；实时热路径线程内复用缓冲，稳态零堆分配。
+- 数值与 Python 参考实现对齐：冷限幅路径与打包不开抖动时逐位相同；热信号限幅、整链与参考误差 ≤ 1 ULP（f32）。A/B 对照、分块不变性、抖动统计与回退路径均有回归测试（`tests/test_rust_audio_core.py` 16 条）。
+- `sp/audio_rs.py` 负责 DLL 加载（`sp/bin/salt_audio.dll`、`SALTPLAYER_AUDIO_RS_DLL` 覆盖、`SALTPLAYER_AUDIO_RS=0` 关闭）；缺失或异常时自动退回纯 Python 参考实现并记录 `_rust_note`。`TruePeakLimiter.process` 被替换（诊断/变异）时块链自动走 Python 路径，保证插桩生效。
+- 便携包清单把 `backend/sp/bin/salt_audio.dll` 列为必需文件；CI 两个作业均先构建 Rust 核心再跑测试。
+- 文档：新增 `native/salt-audio/README.md`，更新音频/架构/测试/发布文档与 README。
+
 ## [1.3.0] - 2026-12-31
 
 ### 音质与音效

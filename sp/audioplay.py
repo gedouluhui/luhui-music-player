@@ -53,6 +53,15 @@ from scipy import signal
 from .limiter import TruePeakLimiter, latency_frames
 from .downmix import DOWNMIX_FALLBACK, gain_for
 
+# 导入时的 `TruePeakLimiter.process` 原始引用：如果它被替换（自检里的「把限幅器换成硬 clip」
+# 变异测试、或诊断插桩），Rust 块链会跳过原生限幅、退回 Python 链，让替换真的生效。
+_LIMITER_PROCESS_REF = TruePeakLimiter.process
+
+try:
+    from . import audio_rs as _audio_rs
+except Exception:  # pragma: no cover - dll/加载器异常时整体退回 Python 实现
+    _audio_rs = None
+
 # 多声道 → 立体声的预留。**不再是一刀切 −6 dB**：改由 sp/downmix.py 按每一首
 # 下混后的实测真峰算（只扣到刚好不撞 ceiling）。DOWNMIX_TRIM 这个名字保留，
 # 它现在是「没量到真峰时的兜底」——也就是改版前的行为，测试与旧文档都还认得它。
@@ -540,6 +549,11 @@ class NativeEngine:
         self._internal_fade_used = False
         self._strict_bit_perfect = False
         self._crossfade_sec = 0.0
+        # Rust DSP 核心（salt_audio.dll）：不可用时为 None，全部退回纯 Python 参考实现。
+        # 注意 `_rust` 是「模块或 None」，测试可置 None 强制走参考实现做 A/B 对照。
+        self._rust = (_audio_rs if (_audio_rs is not None
+                                     and _audio_rs.available() is not None) else None)
+        self._rust_note = ""
 
     # -------------------------------------------------------------- 能力探测
     @staticmethod
@@ -717,7 +731,31 @@ class NativeEngine:
     # ------------------------------------------------------------ DSP（单块）
     def _process_block(self, x: np.ndarray) -> np.ndarray:
         """对一段 (frames,ch) float32 施加全部 DSP。callback 和自检共用这一条，
-        所以「自检里验过的处理」＝「播放时真正跑的处理」，不是两套代码。"""
+        所以「自检里验过的处理」＝「播放时真正跑的处理」，不是两套代码。
+
+        Rust 核心（salt_audio.dll）可用时走 C ABI 的 `salt_dsp_process_block`：
+        整条链在原生代码里跑完、数值用 f64、ctypes 调用期间释放 GIL；否则走
+        `_process_block_py` 参考实现。Rust 侧任何异常都永久降级并记 `_rust_note`，
+        宁可慢一点也保证还有声，不把播放卡死在一个异常上。
+        """
+        if (x.size and self._rust is not None
+                and getattr(TruePeakLimiter, "process", None) is _LIMITER_PROCESS_REF):
+            ch = int(x.shape[1]) if x.ndim == 2 else 1
+            try:
+                if self._lim_on and (self._lim is None or self._lim.rate != self._rate
+                                     or self._lim.ch != ch):
+                    self._lim = TruePeakLimiter(self._rate, ch)
+                if self._lim_on and self._lim.rust_handle() is None:
+                    raise RuntimeError("limiter has no rust backend")
+                return self._rust.process_block(self, x)
+            except Exception as exc:
+                self._rust_note = "%s: %s" % (type(exc).__name__, exc)
+                self._rust = None
+                _trace("rust-dsp-disabled", error=self._rust_note)
+        return self._process_block_py(x)
+
+    def _process_block_py(self, x: np.ndarray) -> np.ndarray:
+        """纯 Python/numpy 参考实现（Rust 核心不可用时的回退，也是 A/B 对照基准）。"""
         if x.size == 0:
             return x
         ch = x.shape[1]

@@ -68,6 +68,15 @@ class TruePeakLimiter:
         self.output_peak = 0.0
         # 前两次 _tp_new 吐的是全局 −2、−1，pad 已经盖住；跳掉后才是 0、1、2…
         self._skip = 2
+        # Rust 后端（salt_audio.dll）：有就用原生状态机跑 process/stats；
+        # 没有（或 SALTPLAYER_AUDIO_RS=0）就退回本文件上半部分的 Python 参考实现。
+        # 两条路径的数值口径按 A/B 对照测试对齐（冷路径逐位直通 / 热路径误差 ~1e-6）。
+        self._rs = None
+        try:
+            from . import audio_rs as _ars
+            self._rs = _ars.new_limiter(self.rate, self.ch, self.ceiling, look_ms)
+        except Exception:
+            self._rs = None
 
     def _tp_new(self, seg: np.ndarray) -> np.ndarray:
         """seg=[x[T-3],x[T-2],x[T-1],x[T],…] ⇒ 全局 T-2 … T+n-3 的真峰包络。"""
@@ -80,6 +89,10 @@ class TruePeakLimiter:
             np.maximum(out, np.abs(y), out=out)
         return out.max(axis=1)
 
+    def rust_handle(self):
+        """Rust 状态机句柄（给 DSP 块链内部调用）；Python 回退路径返回 None。"""
+        return self._rs.handle() if self._rs is not None else None
+
     def process(self, x: np.ndarray) -> np.ndarray:
         x = np.asarray(x, dtype=np.float32)
         n = x.shape[0]
@@ -89,6 +102,11 @@ class TruePeakLimiter:
             x = x[:, None]
         if x.shape[1] != self.ch:
             raise ValueError("channels %d != %d" % (x.shape[1], self.ch))
+        if self._rs is not None:
+            src = np.ascontiguousarray(x)
+            dst = np.empty_like(src)
+            self._rs.process(src, dst, n)
+            return dst
         # 损坏文件解出的一个 NaN/Inf 会走「需要压缩」分支，把 d 污染成 NaN，
         # 随后 self.g 永久 NaN —— 整首歌从此静音/破音，直到换曲。入口先净化，
         # 保证递推状态只见到有限值；Inf 按满幅 1.0 收，NaN 按静音 0.0。
@@ -156,17 +174,27 @@ class TruePeakLimiter:
         self.n_in = T + n
         return y
 
-    def stats(self) -> dict:
-        f = max(1, self.frames)
+    def _stat_dict(self, frames, demand_frames, limited_frames,
+                   min_g, input_peak, output_peak) -> dict:
+        f = max(1, frames)
         return {
             "ceiling": self.ceiling,
             "look_ms": round(1000.0 * self.L / self.rate, 3),
             "latency_ms": round(1000.0 * self.D / self.rate, 3),
             # 0.0＝一次都没压（min_g 精确是 1.0）；正数 dB＝本段最大压了多少。
-            "max_gr_db": round(float(-20.0 * np.log10(max(self.min_g, 1e-12))), 4),
-            "demand_pct": round(100.0 * self.demand_frames / f, 4),
-            "gain_lt_1_pct": round(100.0 * self.limited_frames / f, 4),
-            "input_peak": round(self.input_peak, 6),
-            "output_peak": round(self.output_peak, 6),
-            "frames": self.frames,
+            "max_gr_db": round(float(-20.0 * np.log10(max(min_g, 1e-12))), 4),
+            "demand_pct": round(100.0 * demand_frames / f, 4),
+            "gain_lt_1_pct": round(100.0 * limited_frames / f, 4),
+            "input_peak": round(input_peak, 6),
+            "output_peak": round(output_peak, 6),
+            "frames": frames,
         }
+
+    def stats(self) -> dict:
+        if self._rs is not None:
+            raw = self._rs.stats()
+            return self._stat_dict(int(raw.frames), int(raw.demand_frames),
+                                   int(raw.limited_frames), float(raw.min_g),
+                                   float(raw.input_peak), float(raw.output_peak))
+        return self._stat_dict(self.frames, self.demand_frames, self.limited_frames,
+                               self.min_g, self.input_peak, self.output_peak)

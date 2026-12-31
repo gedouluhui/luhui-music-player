@@ -25,6 +25,12 @@ no scraping, no accounts, no DRM.
 - **WASAPI output.** Shared or exclusive; exclusive bypasses the system mixer and can follow the source
   sample rate for bit-perfect output. TPDF dither only when a 24-bit source lands in a 16-bit container.
 - **DSP**: 10-band EQ, ReplayGain, loudness normalisation, balance, fade-in, 0.5–4× speed.
+- **Rust real-time DSP core** (`native/salt-audio/`, zero third-party crates): the EQ chain,
+  crossfeed, true-peak look-ahead limiter, integer container packing and TPDF dither run in native
+  code on the audio thread (~38 µs per 96 kHz block for the full chain vs ~160 µs in the Python
+  reference; limiter ~19 µs vs ~485 µs). Numerics are aligned with the Python reference (bit-exact
+  cold limiter path); the bundled `sp/bin/salt_audio.dll` is used automatically and the player falls
+  back to pure Python when the DLL is missing or `SALTPLAYER_AUDIO_RS=0`.
 - **Gapless and crossfade**: native next-track prefetch and 0–20 second equal-power transitions.
 - **Library**: incremental scan, album/artist/folder/genre, A–Z jump, search, favourites, playlists, queue.
 - **Smart playlists**: live rule-based queries with text, numeric and favourite conditions, previews, and no arbitrary SQL.

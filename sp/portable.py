@@ -11,6 +11,7 @@ REQUIRED = (
     "LuHuiMusic.exe", "LuHuiMusic.dll", "LuHuiMusic.deps.json",
     "LuHuiMusic.runtimeconfig.json", "LICENSE", "THIRD_PARTY_NOTICES.md",
     "backend/salt_player.py", "backend/sp/api.py", "backend/sp/audioplay.py",
+    "backend/sp/bin/salt_audio.dll",
     "backend/web/index.html", "backend/python/python.exe",
     "backend/python/python312._pth", "backend/requirements.lock",
 )

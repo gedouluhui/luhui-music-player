@@ -25,6 +25,7 @@ def make_root(root: Path) -> None:
         "backend/salt_player.py": b"pass",
         "backend/sp/api.py": b"pass",
         "backend/sp/audioplay.py": b"pass",
+        "backend/sp/bin/salt_audio.dll": b"rust-audio-core",
         "backend/web/index.html": b"html",
         "backend/python/python.exe": b"python",
         "backend/python/python312._pth": b"import site",
@@ -54,6 +55,16 @@ class TestPortable(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "forbidden"):
                 MODULE.create_manifest(root)
             self.assertFalse(MODULE.verify(root)["ok"])
+
+    def test_missing_rust_audio_core_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="salt-portable-rust-") as folder:
+            root = Path(folder)
+            make_root(root)
+            (root / "backend" / "sp" / "bin" / "salt_audio.dll").unlink()
+            MODULE.create_manifest(root)
+            result = MODULE.verify(root)
+            self.assertFalse(result["ok"])
+            self.assertIn("backend/sp/bin/salt_audio.dll", result["missing"])
 
     def test_missing_runtime_files_are_rejected(self):
         with tempfile.TemporaryDirectory(prefix="salt-portable-required-") as folder:

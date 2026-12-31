@@ -27,7 +27,7 @@
 > 这是按椒盐音乐（Salt Player）的功能与交互**独立重写**的实现，
 > 不含椒盐音乐的任何代码或美术素材，与椒盐音乐官方无关。
 
-当前版本：**1.3.0**。
+当前版本：**1.4.0**。
 
 ## 亮点
 
@@ -38,6 +38,10 @@
   24 位源落进 16 位容器时才启用 TPDF 抖动。设备能力与是否真的 bit-perfect 由引擎逐项计算。
 - **十段均衡器 / 响度均衡 / ReplayGain / 左右平衡 / 淡入 / 0.5–4× 变速**，原生档在服务端 DSP，
   浏览器档走 WebAudio。
+- **Rust 实时 DSP 核心**：十段均衡、交叉馈电、真峰值前视限幅、整型容器量化与 TPDF 抖动
+  由 Rust 原生核心（`native/salt-audio/`，零第三方依赖）在实时线程里执行——96 kHz 下整链每块
+  约 38 µs（参考实现约 160 µs），限幅器约 19 µs（参考约 485 µs）；数值与 Python 参考实现逐项
+  对齐（冷段落逐位直通），DLL 缺失或设 `SALTPLAYER_AUDIO_RS=0` 时自动回退。
 - **原生 gapless 与 0–20 秒交叉淡化**：提前解码下一首头部，切歌不靠整页刷新。
 - **曲库**：增量扫描、专辑/艺术家/文件夹/流派、A–Z 拼音快跳、搜索、收藏、歌单、队列。
 - **智能歌单**：用可组合规则实时查询曲库，支持文本、数值、收藏条件与结果预览；不接受任意 SQL。
@@ -144,6 +148,15 @@ python tools\gen_demo.py       :: 重新生成 示例曲库（8 首全合成音�
 python tools\test_lyrics.py    :: LRC 解析检查（读 示例曲库）
 python tools\test_audioplay.py :: 原生引擎离线自检（DSP/环形缓冲/seek/独占协商；不开设备）
 python tools\run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs :: 完整门禁
+```
+
+Rust 音频核心（`native/salt-audio/`，需 Rust 1.77+；DLL 已随仓库分发在 `sp/bin/`，只有改动
+Rust 源码时才需要重新构建）：
+
+```bat
+cargo test --release --manifest-path native\salt-audio\Cargo.toml
+cargo build --release --manifest-path native\salt-audio\Cargo.toml
+copy native\salt-audio\target\release\salt_audio.dll sp\bin\salt_audio.dll
 ```
 
 `test_audioplay.py` 会优先用曲库里的 FLAC/WAV；没有库时用临时生成的 WAV 夹具，

@@ -74,6 +74,19 @@ python -m unittest discover -s tests -p "test_playlist_edges.py" -v
 
 锁住：多块淡入单调连续且按实际输出率换算；播放中 `configure` 不重启淡入、不重置 EQ/交叉馈电状态；`configure` 用当前输出率并给当前曲目重算 ReplayGain；`play` 把 ReplayGain 交给起播而不是提前改引擎；网页分页行点击先 `fetchAll` 再按 id 定位队列；封面缓存命中刷新 mtime；歌单重命名冲突 409/空名 400；`LIKE` 反斜杠转义。
 
+## 1.4.0 Rust 音频核心回归
+
+```bash
+cargo test --release --manifest-path native/salt-audio/Cargo.toml
+python -m unittest discover -s tests -p "test_rust_audio_core.py" -v
+python tools/test_audioplay.py
+```
+
+- Rust 侧 11 条单测：限幅器冷路径逐位延迟、分块不变性、热信号 ceiling 与无平顶、NaN/Inf 净化；打包边界/ties-to-even/24-in-32 对齐；TPDF 抖动范围与无偏；xoshiro 均匀性。
+- Python 侧 16 条对照：块链在 EQ / 声像 / 交叉馈电 / RG / 响度 / 淡入 / 限幅各场景与参考实现误差 ≤ 1 ULP（f32）；淡入跨块单调连续；限幅器冷路径逐位相同、热信号 stats 与参考一致；打包不开抖动与 numpy 逐字节一致；抖动统计；Rust 异常时一次性回退并记录 `_rust_note`；`TruePeakLimiter.process` 被替换时块链走 Python 路径（保证旧变异测试仍然有牙）。
+- 便携包清单新增 `backend/sp/bin/salt_audio.dll` 必需项；缺少该文件的包在 `verify_portable.py` 直接判失败。
+- DLL 未构建时对照用例整类跳过（不把跳过写成通过）；CI 在 Windows 作业里先 `cargo build` 再跑单元测试。
+
 ## 验收纪律
 
 - 新行为先写失败测试，再实现。

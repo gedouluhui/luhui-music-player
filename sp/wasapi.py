@@ -882,6 +882,16 @@ def frames_to_device(out: "Any", bits: int, container: int,
         return np.ascontiguousarray(out, dtype="<f4").tobytes()
     if container not in (16, 32) or bits > container:
         raise ValueError("不支持的容器位／有效位组合：%d in %d" % (bits, container))
+    # Rust 核心可用时整型打包与 TPDF 抖动在原生代码里做（无 numpy 临时数组、
+    # 自带线程局部 RNG）；传了 rng 的调用方（测试复现）仍走下面的 numpy 路径。
+    if rng is None:
+        try:
+            from . import audio_rs as _ars
+            packed = _ars.pack_pcm(out, bits, container, bool(dither))
+            if packed is not None:
+                return packed
+        except Exception:
+            pass
     scale = float(1 << (bits - 1))
     x = np.clip(np.asarray(out, dtype=np.float64), -1.0, 1.0)
     v = x * scale

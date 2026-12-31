@@ -2,12 +2,12 @@
 
 ## 版本
 
-统一使用 SemVer。当前版本 `1.3.0`，同时同步 Python、WinUI 程序集和 Windows manifest。
+统一使用 SemVer。当前版本 `1.4.0`，同时同步 Python、WinUI 程序集和 Windows manifest。
 
 ## 便携包
 
 ```powershell
-packaging/build_portable.ps1 -Version 1.3.0 -PythonDir <embedded-python-dir>
+packaging/build_portable.ps1 -Version 1.4.0 -PythonDir <embedded-python-dir>
 ```
 
 脚本会发布 .NET 10 自包含程序、引导 pip、按哈希锁安装 Python 依赖、生成清单并以固定 ZIP 时间戳压缩。`packaging/verify_portable.py <package-dir-or-zip>` 可独立复验；最终交付前校验的是 ZIP 内字节，而不是暂存目录。清单要求完整运行时文件，发现 `.env`、证书、私钥、设置或曲库文件时直接失败。
@@ -15,11 +15,12 @@ packaging/build_portable.ps1 -Version 1.3.0 -PythonDir <embedded-python-dir>
 桌面直接部署使用 `-NoZip`：只生成并校验解压后的文件夹，不创建压缩包。
 
 ```powershell
-packaging/build_portable.ps1 -Version 1.3.0 -PythonDir <embedded-python-dir> -NoZip
+packaging/build_portable.ps1 -Version 1.4.0 -PythonDir <embedded-python-dir> -NoZip
 ```
 
 ## 构建门槛
 
+0. `cargo test --release --manifest-path native/salt-audio/Cargo.toml` 且 `sp/bin/salt_audio.dll` 与 `native/salt-audio/` 源码同步（改 Rust 必重新构建并提交 DLL）。
 1. `python tools/run_ci.py --kinds static,unit,contracts,audio,lyrics,sbom,docs,update,performance,a11y`
 2. .NET 10 Release 构建零警告零错误。
 3. Windows 私有桌面 UI 巡检通过。
