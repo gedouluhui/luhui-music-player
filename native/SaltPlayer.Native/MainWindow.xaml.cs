@@ -847,6 +847,11 @@ public sealed partial class MainWindow : Window
                 {
                     if (await LoadAzLetterAsync(jump))
                     {
+                        // 真的检查可见列表：只发请求不换列表时，旧实现标题/Bubble 都变了
+                        // 但行还是首字母块，截图显示「点了没反应」。这里让 ui 审计直接翻红。
+                        if (_view.Count != jump.Count || _view.Any(t => !_azTracks.Contains(t)))
+                            throw new InvalidOperationException(
+                                $"A-Z jump mismatch: expected {jump.Count}, visible {_view.Count}");
                         RefreshTracks();
                         ShowAzBubble(jump.Letter);
                         if (_view.Count > 0)
@@ -1710,12 +1715,7 @@ public sealed partial class MainWindow : Window
         if (_viewMode == "songs" && tag != "songs")
         {
             _catalog?.ReleasePages();
-            _azTracks.Clear();
-            _azLetters.Clear();
-            AzRail.ItemsSource = null;
-            _azActive = null;
-            _azMode = false;
-            _azGeneration++;
+            ResetAzState();
         }
         try
         {
@@ -1814,9 +1814,37 @@ public sealed partial class MainWindow : Window
         return FormatLong(seconds);
     }
 
+    // _viewMode 的迁移走这里：离开「所有歌曲」时必须立刻放下 A–Z 状态。否则从
+    // 歌曲页直接点歌单/专辑/智能歌单时 _azMode 与字母块会被带进下一个视图，
+    // 再回到歌曲页时 ShowSongs 仍按旧的单个字母块铺列表（用户看到的是「字母
+    // 索引只记住第一次跳转」）。
+    private void SetViewMode(string mode)
+    {
+        if (_viewMode == "songs" && mode != "songs") ResetAzState();
+        _viewMode = mode;
+    }
+
+    private void ResetAzState()
+    {
+        _azMode = false;
+        _azGeneration++;
+        _azTracks.Clear();
+        _azLetters.Clear();
+        if (AzRail is not null) AzRail.ItemsSource = null;
+        _azActive = null;
+    }
+
+    private void ScrollAzTracksToTop()
+    {
+        if (_view.Count == 0) return;
+        TrackList.ScrollIntoView(_view[0], ScrollIntoViewAlignment.Leading);
+        var sv = _azScroll ?? FindScrollViewer(TrackList);
+        sv?.ChangeView(null, 0, null, true);
+    }
+
     private void ShowHome()
     {
-        _viewMode = "home";
+        SetViewMode("home");
         _context = "首页";
         _backTarget = "home";
         ShowOnly(HomeView);
@@ -1829,7 +1857,7 @@ public sealed partial class MainWindow : Window
 
     private void ShowSongs()
     {
-        _viewMode = "songs";
+        SetViewMode("songs");
         _base = _azMode ? _azTracks : (_catalog?.Items.ToList() ?? _allTracks);
         if (!_azMode && _catalog is not null) TrackList.ItemsSource = _catalog.Items;
         _context = "所有歌曲";
@@ -1874,11 +1902,7 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            _azMode = false;
-            _azGeneration++;
-            _azTracks.Clear();
-            _azLetters.Clear();
-            AzRail.ItemsSource = null;
+            ResetAzState();
         }
         ShowSongs();
     }
@@ -1914,13 +1938,15 @@ public sealed partial class MainWindow : Window
             $"tracks?order=az&letter={Uri.EscapeDataString(letter.Letter)}");
         if (request != _azGeneration || _viewMode != "songs") return false;
         _azTracks = tracks;
+        // _view 是 RefreshTracks 从 _base 派生的；这里必须同步换掉 _base，
+        // 否则标题和气泡已经变成新字母，列表却还是第一次进入 A–Z 时那份。
+        _base = _azTracks;
         _subPrefix = $"A–Z · {letter.Letter} · ";
         SetAzActive(letter);
         if (_azMode)
         {
             RefreshTracks();
-            if (_view.Count > 0)
-                TrackList.ScrollIntoView(_view[0], ScrollIntoViewAlignment.Leading);
+            ScrollAzTracksToTop();
         }
         return true;
     }
@@ -1928,7 +1954,14 @@ public sealed partial class MainWindow : Window
     private async void AzLetter_Click(object sender, RoutedEventArgs e)
     {
         if (!_azMode || (sender as FrameworkElement)?.DataContext is not AzLetter letter) return;
-        if (letter.Count <= 0 || ReferenceEquals(_azActive, letter)) return;
+        if (letter.Count <= 0) return;
+        if (ReferenceEquals(_azActive, letter))
+        {
+            // 再点当前字母不是「没反应」：回到这块开头并亮出字母气泡。
+            ShowAzBubble(letter.Letter);
+            ScrollAzTracksToTop();
+            return;
+        }
         try
         {
             if (await LoadAzLetterAsync(letter)) ShowAzBubble(letter.Letter);
@@ -2007,7 +2040,7 @@ public sealed partial class MainWindow : Window
         _favCount = _favorites.Count;
         NavFavCount.Text = _favCount.ToString("N0");
 
-        _viewMode = "favorites";
+        SetViewMode("favorites");
         _base = _favorites;
         _context = "我喜欢的";
         _subPrefix = "";
@@ -2024,7 +2057,7 @@ public sealed partial class MainWindow : Window
         _history.AddRange(r.Items.Select(Unify));
         foreach (var t in _history) PrepareTrack(t);
 
-        _viewMode = "history";
+        SetViewMode("history");
         _base = _history;
         _context = "最近播放";
         _subPrefix = "";
@@ -2044,7 +2077,7 @@ public sealed partial class MainWindow : Window
         }
         var picks = r.Items.Select(Unify).ToList();
         foreach (var track in picks) PrepareTrack(track);
-        _viewMode = "radio";
+        SetViewMode("radio");
         _base = picks;
         _context = "随意电台";
         _subPrefix = "随机抽取 · ";
@@ -2059,7 +2092,7 @@ public sealed partial class MainWindow : Window
 
     private void ShowAlbums()
     {
-        _viewMode = "albums";
+        SetViewMode("albums");
         _context = "专辑";
         _backTarget = "home";
         ShowOnly(AlbumGrid);
@@ -2069,7 +2102,7 @@ public sealed partial class MainWindow : Window
 
     private void ShowArtists()
     {
-        _viewMode = "artists";
+        SetViewMode("artists");
         _context = "艺术家";
         _backTarget = "home";
         ShowOnly(ArtistGrid);
@@ -2095,7 +2128,7 @@ public sealed partial class MainWindow : Window
                     : _api.TextCover(f.Name, ""),
             });
         }
-        _viewMode = "folders";
+        SetViewMode("folders");
         _context = "文件夹";
         _backTarget = "home";
         ShowOnly(CategoryGrid);
@@ -2119,7 +2152,7 @@ public sealed partial class MainWindow : Window
                 CoverUrl = _api.TextCover(g.Name, ""),
             });
         }
-        _viewMode = "genres";
+        SetViewMode("genres");
         _context = "流派";
         _backTarget = "home";
         ShowOnly(CategoryGrid);
@@ -2151,7 +2184,7 @@ public sealed partial class MainWindow : Window
         var url = category.Kind == "folder"
             ? "tracks?order=default&folder=" + Uri.EscapeDataString(category.Key)
             : "tracks?order=album&genre=" + Uri.EscapeDataString(category.Key);
-        _viewMode = category.Kind == "folder" ? "folder" : "genre";
+        SetViewMode(category.Kind == "folder" ? "folder" : "genre");
         _base = await LoadAllTracksAsync(url);
         _context = category.Title;
         _subPrefix = "";
@@ -2182,7 +2215,7 @@ public sealed partial class MainWindow : Window
         var url = "tracks?order=album" +
                   "&album=" + Uri.EscapeDataString(album.Album) +
                   "&group_artist=" + Uri.EscapeDataString(album.ArtistText);
-        _viewMode = "album";
+        SetViewMode("album");
         _base = await LoadAllTracksAsync(url);
         _context = album.Album;
         _subPrefix = album.Year is > 0 ? $"{album.ArtistText} · {album.Year} · " : $"{album.ArtistText} · ";
@@ -2200,7 +2233,7 @@ public sealed partial class MainWindow : Window
     private async Task ShowArtistAsync(ArtistInfo artist)
     {
         var url = "tracks?order=album&group_artist=" + Uri.EscapeDataString(artist.Name);
-        _viewMode = "artist";
+        SetViewMode("artist");
         _base = await LoadAllTracksAsync(url);
         _context = artist.Name;
         _subPrefix = $"{artist.Albums:N0} 张专辑 · ";
@@ -2216,7 +2249,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowPlaylistAsync(PlaylistInfo playlist)
     {
-        _viewMode = "playlist";
+        SetViewMode("playlist");
         _playlistId = playlist.Id;
         _base = await LoadAllTracksAsync($"playlist/{playlist.Id}");
         _context = playlist.Name;
@@ -2263,8 +2296,21 @@ public sealed partial class MainWindow : Window
             _ = GoToAsync("songs");
             return;
         }
+        if (_viewMode == "songs" && _azMode && SearchBox.Text.Trim().Length > 0)
+            ExitAzForSearch();
         _searchDelay.Stop();
         _searchDelay.Start();
+    }
+
+    private void ExitAzForSearch()
+    {
+        ResetAzState();
+        _base = _catalog?.Items.ToList() ?? _allTracks;
+        _subPrefix = "";
+        SortBox.IsEnabled = true;
+        SortDirButton.IsEnabled = true;
+        ConfigureHeader("所有歌曲", "", sort: true, actions: true);
+        UpdateAzRail();
     }
 
     private void SortBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -2332,7 +2378,9 @@ public sealed partial class MainWindow : Window
             return;
         }
         var term = SearchBox.Text.Trim();
-        IEnumerable<Track> seq = _base;
+        // A–Z 模式下列表只有当前字母块；搜索必须回到全曲库，否则用户搜「晴天」
+        // 却只在 S 块里找。与网页版的全局搜索语义保持一致。
+        IEnumerable<Track> seq = _viewMode == "songs" && _azMode ? _azTracks : _base;
         if (term.Length > 0)
         {
             seq = seq.Where(t => Matches(t, term));
@@ -4098,7 +4146,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowSettingsAsync()
     {
-        _viewMode = "settings";
+        SetViewMode("settings");
         ConfigureHeader("设置", "偏好、音质与音乐库", sort: false, actions: false);
         // 设置页没有可搜索的内容；顺手把搜索与 A–Z 收起，页头只留标题。
         SearchHost.Visibility = Visibility.Collapsed;
@@ -4476,11 +4524,7 @@ public sealed partial class MainWindow : Window
         _fresh.Clear();
         _albumsAll.Clear();
         _artistsAll.Clear();
-        _azTracks.Clear();
-        _azLetters.Clear();
-        AzRail.ItemsSource = null;
-        _azMode = false;
-        _azGeneration++;
+        ResetAzState();
         try
         {
             _boot = await _api!.GetAsync<BootstrapResponse>("bootstrap");

@@ -237,34 +237,126 @@ _STREAM_FACTS_LOCK = threading.Lock()
 _STREAM_FACTS: Dict[tuple, Dict[str, Any]] = {}
 
 
-def load_settings() -> Dict[str, Any]:
+_SETTINGS_ENUMS = {
+    "theme": {"dark", "light", "system"},
+    "accent_mode": {"cover", "preset"},
+    "play_mode": {"list_loop", "one_loop", "shuffle", "normal"},
+    "lyric_mode": {"center", "top"},
+    "audio_engine": {"chromium", "native"},
+    "replaygain_mode": {"off", "track", "album"},
+}
+_SETTINGS_RANGES = {
+    "volume": (0.0, 1.0),
+    "rate": (0.5, 4.0),
+    "crossfade_sec": (0.0, 20.0),
+    "audio_balance": (-1.0, 1.0),
+    "audio_fade_in": (0.0, 10.0),
+    "lyric_offset": (-30.0, 30.0),
+    "audio_speakers_amount": (0.0, 1.0),
+    "replaygain_preamp": (-20.0, 20.0),
+    "desktop_lyric_scale": (0.6, 2.0),
+}
+_NULLABLE_INT_SETTINGS = {"last_track", "audio_device", "x", "y", "w", "h"}
+_NULLABLE_STR_SETTINGS = {"audio_device_id", "last_view"}
+
+
+def _finite_number(value: Any) -> bool:
+    return (not isinstance(value, bool) and isinstance(value, (int, float))
+            and math.isfinite(float(value)))
+
+
+def _clean_setting(key: str, default: Any, value: Any) -> Any:
+    """Merge one persisted setting only if it has the right shape.
+
+    损坏/手改的 settings.json（比如 `[]`、`"volume": "x"`、`eq_gains` 不足 10 项）
+    以前能一路送到 WinUI 反序列化或音频引擎，表现是「启动失败」或「一进设置页就炸」。
+    这里按默认值的类型逐字段收敛；未知键丢弃，坏值回退默认，合法值原样通过。
+    """
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else default
+    if isinstance(default, (int, float)):
+        if not _finite_number(value):
+            return default
+        num = float(value)
+        lo_hi = _SETTINGS_RANGES.get(key)
+        if lo_hi is not None:
+            num = max(lo_hi[0], min(lo_hi[1], num))
+        return int(round(num)) if isinstance(default, int) else num
+    if isinstance(default, str):
+        if not isinstance(value, str):
+            return default
+        allowed = _SETTINGS_ENUMS.get(key)
+        if allowed is not None and value not in allowed:
+            return default
+        return value[:512]
+    if isinstance(default, list):
+        if key == "eq_gains":
+            if not isinstance(value, list):
+                return list(default)
+            out = []
+            for i, base in enumerate(default):
+                item = value[i] if i < len(value) else base
+                out.append(max(-24.0, min(24.0, float(item)))
+                           if _finite_number(item) else base)
+            return out
+        return list(default)
+    if isinstance(default, dict):
+        if not isinstance(value, dict):
+            return {k: (dict(v) if isinstance(v, dict) else v) for k, v in default.items()}
+        out: Dict[str, Any] = {}
+        for k, dv in default.items():
+            if k in value:
+                out[k] = _clean_setting(k, dv, value[k])
+            else:
+                out[k] = dict(dv) if isinstance(dv, dict) else dv
+        return out
+    if default is None:
+        if value is None:
+            return None
+        if key in _NULLABLE_INT_SETTINGS:
+            if _finite_number(value):
+                return int(round(float(value)))
+            return None
+        if key in _NULLABLE_STR_SETTINGS:
+            return value[:512] if isinstance(value, str) else None
+        return value
+    return value
+
+
+def _sanitize_settings(raw: Any) -> Dict[str, Any]:
     merged = json.loads(json.dumps(DEFAULT_SETTINGS))
+    if not isinstance(raw, dict):
+        return merged
+    for k, v in raw.items():
+        if k in DEFAULT_SETTINGS:
+            merged[k] = _clean_setting(k, DEFAULT_SETTINGS[k], v)
+    return merged
+
+
+def load_settings() -> Dict[str, Any]:
     try:
         raw = json.loads(settings_path().read_text("utf-8"))
     except Exception:
         raw = {}
-    for k, v in raw.items():
-        if k == "window" and isinstance(v, dict):
-            merged["window"].update({kk: vv for kk, vv in v.items() if kk in merged["window"]})
-        else:
-            merged[k] = v
-    return merged
+    return _sanitize_settings(raw)
+
+
+_SETTINGS_LOCK = threading.Lock()
 
 
 def save_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
-    cur = load_settings()
-    for k, v in (patch or {}).items():
-        if k not in DEFAULT_SETTINGS:
-            continue
-        if k == "window" and isinstance(v, dict):
-            cur["window"].update(v)
-        else:
-            cur[k] = v
-    p = settings_path()
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), "utf-8")
-    os.replace(tmp, p)
-    return cur
+    with _SETTINGS_LOCK:
+        cur = load_settings()
+        if isinstance(patch, dict):
+            for k, v in patch.items():
+                if k not in DEFAULT_SETTINGS:
+                    continue
+                cur[k] = _clean_setting(k, DEFAULT_SETTINGS[k], v)
+        p = settings_path()
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), "utf-8")
+        os.replace(tmp, p)
+        return cur
 
 
 # ------------------------------------------------------------------ helpers

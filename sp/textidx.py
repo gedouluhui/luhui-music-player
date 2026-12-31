@@ -6,11 +6,13 @@
 归错字母（首字母并不严格按 GBK 码分段对齐，边界一刀切就串组）——用错表做首字母索引，
 等于把用户点名要修的 bug 再抄一遍。这里逐双字节存首字母，查一个字就是一次 O(1) 定位。
 
-_首字母只认「标题/艺人名/专辑名」的第一个非空字符：
-  · ASCII 字母 → 大写；数字与符号 → '#'（经典点唱机把这些归到 #，符合“R 开头”字面直觉）；
+_首字母忽略开头的标点与括号（《{（[“ 等），停在第一个有内容意义的字符：
+  · ASCII 字母 → 大写；数字与非标点符号 → '#'（经典点唱机把这些归到 #）；
   · 汉字 → 编成 GBK 双字节查表；不在表里（GBK 覆盖不到的怪字/日文谚文等）→ '#'。
 """
 from __future__ import annotations
+
+import unicodedata
 
 from ._pinyin_table import TABLE, SLOT_COUNT
 
@@ -37,9 +39,9 @@ def pinyin_initial(s: str) -> str:
     """取一段文字的首字母：A–Z 或 '#'。空串按 '#'。"""
     if not s:
         return "#"
-    # 跳过前导空白，找第一个“真字符”（'  江南' 归 J，不是 #）。
+    # 跳过前导空白与标点（'  江南' 归 J，《晴天》归 Q），数字/符号照旧归 #。
     for ch in s:
-        if ch.isspace():
+        if ch.isspace() or unicodedata.category(ch).startswith("P"):
             continue
         o = ord(ch)
         if 0x41 <= o <= 0x5A:      # A-Z

@@ -132,7 +132,8 @@ def main() -> int:
             scan_env = dict(os.environ, SALTPLAYER_DATA=str(data), PYTHONUTF8="1")
             scan = subprocess.run(
                 [sys.executable, "-c",
-                 "from sp import db, scanner; import sys, json; "
+                 "import json, os, sys; sys.path.insert(0, os.getcwd()); "
+                 "from sp import db, scanner; "
                  "lid=db.add_library(sys.argv[1], 'audit'); "
                  "result=scanner.scan_library(lid, include_unsupported=True, force=True); "
                  "result['tracks']=db.stats()['tracks']; print(json.dumps(result))",
@@ -220,7 +221,8 @@ def main() -> int:
     finally:
         if pid:
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
         if thread:
             thread.Close()
         if proc:

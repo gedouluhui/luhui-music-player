@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.2.4",
+    [string]$Version = "1.2.5",
     [Parameter(Mandatory = $true)]
     [string]$PythonDir,
     [string]$OutputRoot = "dist",
@@ -30,32 +30,64 @@ Copy-Item (Join-Path $Root "salt_player.py") $Backend
 Copy-Item (Join-Path $Root "sp") $Backend -Recurse
 Copy-Item (Join-Path $Root "web") $Backend -Recurse
 Copy-Item (Join-Path $Root "requirements.lock") $Backend
+# Ship source only: ignored .bak-* / .pre_* backups and __pycache__ from the
+# working tree must not leak into the portable package.
+foreach ($Dir in @((Join-Path $Backend "sp"), (Join-Path $Backend "web"))) {
+    Get-ChildItem $Dir -Recurse -Force -Directory -Filter "__pycache__" |
+        Remove-Item -Recurse -Force
+    Get-ChildItem $Dir -Recurse -Force -File |
+        Where-Object { $_.Name -match '\.(bak-.*|pre_.*)$' -or $_.Extension -in '.pyc', '.pyo' } |
+        Remove-Item -Force
+}
 New-Item -ItemType Directory -Path (Join-Path $Backend "python") -Force | Out-Null
 Copy-Item (Join-Path $PythonDir "*") (Join-Path $Backend "python") -Recurse -Force
+$Pth = Get-ChildItem (Join-Path $Backend "python") -Filter "python*._pth" | Select-Object -First 1
+if ($Pth) {
+    (Get-Content $Pth.FullName -Raw).Replace("#import site", "import site") | Set-Content $Pth.FullName -Encoding Ascii
+}
 $SitePackages = Join-Path $Backend "python/Lib/site-packages"
+# Reuse the pip shipped in the supplied runtime instead of downloading the
+# rolling get-pip.py on every build (upstream updates break its pinned hash).
+$PipBootstrap = Join-Path $OutputRoot "pip-bootstrap"
+if (Test-Path $PipBootstrap) { Remove-Item $PipBootstrap -Recurse -Force }
+$HadPip = Test-Path (Join-Path $SitePackages "pip/__init__.py")
+if ($HadPip) {
+    New-Item -ItemType Directory -Path $PipBootstrap -Force | Out-Null
+    Copy-Item (Join-Path $SitePackages "pip") $PipBootstrap -Recurse -Force
+    Get-ChildItem $SitePackages -Filter "pip-*.dist-info" -Directory |
+        ForEach-Object { Copy-Item $_.FullName $PipBootstrap -Recurse -Force }
+}
 if (Test-Path $SitePackages) { Remove-Item $SitePackages -Recurse -Force }
+New-Item -ItemType Directory -Path $SitePackages -Force | Out-Null
+if ($HadPip) {
+    Copy-Item (Join-Path $PipBootstrap "*") $SitePackages -Recurse -Force
+    Remove-Item $PipBootstrap -Recurse -Force
+}
 Copy-Item (Join-Path $Root "LICENSE") $Stage
 Copy-Item (Join-Path $Root "THIRD_PARTY_NOTICES.md") $Stage
 Copy-Item (Join-Path $Root "README.md") $Stage
 
 $PackagedPython = Join-Path $Backend "python/python.exe"
-$GetPip = Join-Path $OutputRoot "get-pip.py"
-$GetPipHash = "356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98"
-$GetPipActual = if (Test-Path -LiteralPath $GetPip) {
-    (Get-FileHash -LiteralPath $GetPip -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-if ($GetPipActual -ne $GetPipHash) {
-    python -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" `
-        "https://bootstrap.pypa.io/get-pip.py" $GetPip
-    if ($LASTEXITCODE -ne 0) { throw "get-pip download failed" }
-    $GetPipActual = (Get-FileHash -LiteralPath $GetPip -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-if ($GetPipActual -ne $GetPipHash) { throw "get-pip hash mismatch" }
-& $PackagedPython $GetPip --no-warn-script-location
-if ($LASTEXITCODE -ne 0) { throw "pip bootstrap failed" }
-$Pth = Get-ChildItem (Join-Path $Backend "python") -Filter "python*._pth" | Select-Object -First 1
-if ($Pth) {
-    (Get-Content $Pth.FullName -Raw).Replace("#import site", "import site") | Set-Content $Pth.FullName -Encoding Ascii
+& $PackagedPython -m pip --version | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    $GetPip = Join-Path $OutputRoot "get-pip.py"
+    $GetPipHash = if ($env:SALTPLAYER_GETPIP_SHA256) {
+        $env:SALTPLAYER_GETPIP_SHA256.ToLowerInvariant()
+    } else {
+        "5e94c07a6edd97b0253953e677990add4f01a9ae5a56ee3ff00fbfa17156985f"
+    }
+    $GetPipActual = if (Test-Path -LiteralPath $GetPip) {
+        (Get-FileHash -LiteralPath $GetPip -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    if ($GetPipActual -ne $GetPipHash) {
+        python -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" `
+            "https://bootstrap.pypa.io/get-pip.py" $GetPip
+        if ($LASTEXITCODE -ne 0) { throw "get-pip download failed" }
+        $GetPipActual = (Get-FileHash -LiteralPath $GetPip -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    if ($GetPipActual -ne $GetPipHash) { throw "get-pip hash mismatch (set SALTPLAYER_GETPIP_SHA256 to the reviewed hash)" }
+    & $PackagedPython $GetPip --no-warn-script-location
+    if ($LASTEXITCODE -ne 0) { throw "pip bootstrap failed" }
 }
 & $PackagedPython -m pip install --require-hashes -r (Join-Path $Backend "requirements.lock") `
     --target (Join-Path $Backend "python/Lib/site-packages")

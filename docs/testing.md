@@ -46,6 +46,23 @@ python -m unittest tests.test_native_boot_contract -v
 
 2026-11-28 本机 1792 首曲库实测：点击“全部歌曲”中的曲目会先补齐当前搜索/排序下的全部分页，再建立队列；9 页加载耗时 0.191–0.290 秒。私有桌面 `queueall` 场景记录 `play-from n=1792` 与 `queue-all count=1792 total=1792`。分页失败时中止起播并提示，不静默截断为第一页 200 首，也不无限重试。
 
+## A–Z 拼音索引回归
+
+```bash
+python -m unittest discover -s tests -p "test_native_boot_contract.py" -v
+python -m unittest discover -s tests -p "test_index_and_text.py" -v
+```
+
+契约锁住：切字母必须同时替换 `_base` 与可见列表；离开歌曲视图统一释放 A–Z 状态；搜索退出字母过滤；审计场景核对字母块计数与成员；首字母忽略前导标点；Big5/Shift_JIS/GBK 歌词按可读性择优解码。
+
+设置自愈回归：
+
+```bash
+python -m unittest discover -s tests -p "test_settings_hygiene.py" -v
+```
+
+损坏的 `settings.json`（非对象 JSON、错误类型、越界值、不足 10 项的 `eq_gains`）必须回退默认值或逐字段收敛，合法窗口位置保持不变。
+
 ## 验收纪律
 
 - 新行为先写失败测试，再实现。

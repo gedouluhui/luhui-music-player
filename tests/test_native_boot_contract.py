@@ -71,6 +71,52 @@ class TestNativeBootContract(unittest.TestCase):
         self.assertLess(boot.index("await RefreshSmartPlaylistsAsync()"),
                         boot.index("SetBootStatus(\"正在恢复播放队列…\")"))
 
+    def test_az_letter_jump_updates_visible_catalog(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("private async Task<bool> LoadAzLetterAsync")
+        end = source.index("private async void AzLetter_Click", start)
+        block = source[start:end]
+        # 旧实现只换 _azTracks 不换 _base：标题和气泡变了，RefreshTracks 仍画旧字母块。
+        self.assertIn("_base = _azTracks;", block)
+        self.assertIn("RefreshTracks();", block)
+        refresh = source[source.index("private void RefreshTracks()"):]
+        refresh = refresh[:refresh.index("private async Task<bool> RefreshSongCatalogAsync")]
+        self.assertIn("_viewMode == \"songs\" && _azMode ? _azTracks : _base", refresh)
+
+    def test_az_same_letter_click_scrolls_back_to_top(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("private async void AzLetter_Click")
+        end = source.index("private void SetAzActive", start)
+        handler = source[start:end]
+        self.assertIn("ReferenceEquals(_azActive, letter)", handler)
+        self.assertIn("ScrollAzTracksToTop();", handler)
+
+    def test_leaving_songs_resets_az_state_for_every_entry_path(self):
+        source = CODE.read_text(encoding="utf-8")
+        smart = (CODE.parent / "MainWindow.SmartPlaylists.cs").read_text(encoding="utf-8")
+        self.assertIn("if (_viewMode == \"songs\" && mode != \"songs\") ResetAzState();", source)
+        self.assertIn("SetViewMode(\"playlist\");", source)
+        self.assertIn("SetViewMode(\"album\");", source)
+        self.assertIn("SetViewMode(\"smart_playlist\");", smart)
+        self.assertNotIn("_viewMode = \"playlist\";", source)
+        self.assertNotIn("_viewMode = \"smart_playlist\";", smart)
+
+    def test_search_in_az_mode_returns_to_full_library(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("private void SearchBox_TextChanged")
+        end = source.index("private void ExitAzForSearch", start)
+        handler = source[start:end]
+        self.assertIn("_azMode && SearchBox.Text.Trim().Length > 0", handler)
+        self.assertIn("ExitAzForSearch();", handler)
+        self.assertIn("_base = _catalog?.Items.ToList() ?? _allTracks;", source)
+
+    def test_ui_audit_asserts_az_jump_visible_rows(self):
+        source = CODE.read_text(encoding="utf-8")
+        start = source.index("private async Task AuditScenarioAsync")
+        block = source[start:start + 5000]
+        self.assertIn("A-Z jump mismatch", block)
+        self.assertIn("_view.Any(t => !_azTracks.Contains(t))", block)
+
 
 if __name__ == "__main__":
     unittest.main()

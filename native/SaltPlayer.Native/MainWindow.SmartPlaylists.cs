@@ -114,7 +114,7 @@ public partial class MainWindow
 
     private async Task ShowSmartPlaylistAsync(SmartPlaylistInfo playlist)
     {
-        _viewMode = "smart_playlist";
+        SetViewMode("smart_playlist");
         _smartPlaylistId = playlist.Id;
         _smartCatalog ??= new LibraryCatalog(_api!, Unify);
         if (!await RefreshSmartCatalogAsync().ConfigureAwait(true)) return;
