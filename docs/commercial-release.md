@@ -1,6 +1,6 @@
 # 商业发行指南（安装包、文件关联、签名与“能卖钱”合规）
 
-本文对应 **1.7.0**。所有许可证结论均由 `tools/audit_commercial_licenses.py` 对**实际打包产物**读取 `.dist-info` METADATA 与 `ffmpeg -version` 编译参数实测得出，不是凭印象写的。本文是工程合规清单，不替代律师的正式法律意见。
+本文对应 **1.7.1**。所有许可证结论均由 `tools/audit_commercial_licenses.py` 对**实际打包产物**读取 `.dist-info` METADATA 与 `ffmpeg -version` 编译参数实测得出，不是凭印象写的。本文是工程合规清单，不替代律师的正式法律意见。
 
 ## 一、两条商业路线：先把“卖钱”说清楚
 
@@ -30,7 +30,7 @@ GPL-3.0 **明确允许收费销售**（FSF 官方立场：你可以为 GPL 软�
 
 **其余组件对闭源都是友好的（实测/核对）**：
 - `numpy`（BSD-3-Clause 等）、`scipy`（BSD-3-Clause）、`Pillow`（MIT-CMU）、`PyAudioWPatch`（Apache-2.0）、`imageio-ffmpeg` Python 封装本身（BSD-2-Clause）——均可商用闭源（保留版权 Notice）。
-- **Symphonia 0.5.5** 为 **MPL-2.0**：MPL-2.0 是文件级弱传染许可证，允许与闭源商业软件静态链接进同一二进制；只要你不修改 Symphonia 的源文件，就只需在 `THIRD_PARTY_NOTICES.md` 中注明版本、附 MPL-2.0 许可证文本与上游源码链接（安装脚本已把 `THIRD_PARTY_NOTICES.md` 放进安装目录）。若修改了 Symphonia 自身 `.rs` 文件，则需公开那些**被修改的 MPL 文件**源码（不需要公开你自己的代码）。
+- **Symphonia 0.5.5** 为 **MPL-2.0**：MPL-2.0 是文件级弱传染许可证，允许与闭源商业软件静态链接进同一二进制；只要你不修改 Symphonia 的源文件，就只需注明版本、附 MPL-2.0 许可证文本与对应源码获取方式（本包已随附 `licenses/MPL-2.0.txt` 全文与 `SOURCE.txt` 中每个 Symphonia crate 的固定版本源码归档 URL，安装脚本亦会打入 `{app}`）。若修改了 Symphonia 自身 `.rs` 文件，则需公开那些**被修改的 MPL 文件**源码（不需要公开你自己的代码）。
 - Symphonia 的传递依赖（`encoding_rs` BSD-3-Clause/Apache/MIT、`bytemuck` Zlib/MIT/Apache、其余 `arrayvec/lazy_static/log` 等）均为 MIT/Apache/BSD/Zlib，可闭源商用。
 - 商标与专利提醒：软件名称 `LuHui` 为自有品牌；不要未经授权贴「Dolby / DTS / Hi-Res Audio」认证金标 Logo；AAC-LC 核心专利大部分已到期，但面向全球闭源商业发售前建议就目标销售国家做一次专利自由实施（FTO）快速核查。
 

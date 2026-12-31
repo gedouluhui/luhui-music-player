@@ -7,7 +7,7 @@
 //!   · 浮点 → 设备整型容器打包与 TPDF 抖动（`salt_pack_pcm_f64`）。
 //!
 //! 设计原则：
-//!   · 全部 C ABI，无外部依赖（离线可构建），panic=abort 不向调用方展开；
+//!   · 全部 C ABI，无外部依赖；所有导出经 `ffi_guard`（catch_unwind）兜底，panic 永不跨 FFI 展开；
 //!   · 滤波器状态由调用方（Python 引擎）持有并传入，保持既有状态机语义与测试可观测性；
 //!   · 数值口径与 Python 参考实现一致：关键位置保留 f32 量化 / 运算顺序，便于 A/B 对照；
 //!   · 所有入口做参数校验，坏指针/坏尺寸返回负错误码而不是崩溃。
@@ -26,8 +26,26 @@ pub use loudness::LoudnessStats;
 pub use limiter::{Limiter, LimiterStats};
 
 use std::os::raw::c_char;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Once;
 
-static VERSION: &[u8] = b"1.7.0\0";
+static VERSION: &[u8] = b"1.7.1\0";
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+/// FFI 边界异常隔离：默认 unwind 模式下捕获 Rust panic 并返回安全错误值，
+/// 避免损坏/恶意媒体触发库内部 panic 时直接终止宿主播放器进程。
+pub(crate) fn ffi_guard<T, F: FnOnce() -> T>(default: T, f: F) -> T {
+    PANIC_HOOK_ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            eprintln!("salt_audio: panic contained at FFI boundary ({loc})");
+        }));
+    });
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
+}
 
 /// 返回核心版本字符串（静态存储，调用方不得释放）。
 #[no_mangle]
@@ -46,28 +64,32 @@ pub unsafe extern "C" fn salt_limiter_new(
     ceiling: f64,
     look_ms: f64,
 ) -> *mut Limiter {
-    if rate == 0 || ch == 0 || ch > 16 {
-        return std::ptr::null_mut();
-    }
-    let ceiling = if ceiling.is_finite() && ceiling > 0.0 && ceiling <= 1.0 {
-        ceiling
-    } else {
-        limiter::DEFAULT_CEILING
-    };
-    let look = if look_ms.is_finite() && look_ms > 0.0 {
-        look_ms
-    } else {
-        limiter::LOOK_MS
-    };
-    Box::into_raw(Box::new(Limiter::new(rate as i64, ch as usize, ceiling, look)))
+    ffi_guard(std::ptr::null_mut(), || {
+        if rate == 0 || ch == 0 || ch > 16 {
+            return std::ptr::null_mut();
+        }
+        let ceiling = if ceiling.is_finite() && ceiling > 0.0 && ceiling <= 1.0 {
+            ceiling
+        } else {
+            limiter::DEFAULT_CEILING
+        };
+        let look = if look_ms.is_finite() && look_ms > 0.0 {
+            look_ms
+        } else {
+            limiter::LOOK_MS
+        };
+        Box::into_raw(Box::new(Limiter::new(rate as i64, ch as usize, ceiling, look)))
+    })
 }
 
 /// 释放限幅器；空指针安全。
 #[no_mangle]
 pub unsafe extern "C" fn salt_limiter_free(p: *mut Limiter) {
-    if !p.is_null() {
-        drop(Box::from_raw(p));
-    }
+    ffi_guard((), || {
+        if !p.is_null() {
+            drop(Box::from_raw(p));
+        }
+    });
 }
 
 /// 处理一块交织 float32 音频；`dst` 可与 `src` 同址。返回 0 成功，负值错误。
@@ -78,41 +100,47 @@ pub unsafe extern "C" fn salt_limiter_process(
     dst: *mut f32,
     frames: u32,
 ) -> i32 {
-    if p.is_null() || (frames > 0 && (src.is_null() || dst.is_null())) {
-        return -1;
-    }
-    let lim = &mut *p;
-    let n = frames as usize;
-    if n == 0 {
-        return 0;
-    }
-    let total = match n.checked_mul(lim.ch) {
-        Some(v) => v,
-        None => return -2,
-    };
-    let input = std::slice::from_raw_parts(src, total);
-    let output = std::slice::from_raw_parts_mut(dst, total);
-    lim.process(input, output, n);
-    0
+    ffi_guard(-1, || {
+        if p.is_null() || (frames > 0 && (src.is_null() || dst.is_null())) {
+            return -1;
+        }
+        let lim = unsafe { &mut *p };
+        let n = frames as usize;
+        if n == 0 {
+            return 0;
+        }
+        let total = match n.checked_mul(lim.ch) {
+            Some(v) => v,
+            None => return -2,
+        };
+        let input = unsafe { std::slice::from_raw_parts(src, total) };
+        let output = unsafe { std::slice::from_raw_parts_mut(dst, total) };
+        lim.process(input, output, n);
+        0
+    })
 }
 
 /// 读取统计（帧数、需求帧、限幅帧、最小增益、输入/输出峰）。
 #[no_mangle]
 pub unsafe extern "C" fn salt_limiter_stats(p: *const Limiter, out: *mut LimiterStats) -> i32 {
-    if p.is_null() || out.is_null() {
-        return -1;
-    }
-    *out = (*p).stats();
-    0
+    ffi_guard(-1, || {
+        if p.is_null() || out.is_null() {
+            return -1;
+        }
+        unsafe { *out = (*p).stats() };
+        0
+    })
 }
 
 /// 整链固定延迟 D（帧）。
 #[no_mangle]
 pub unsafe extern "C" fn salt_limiter_latency(p: *const Limiter) -> u32 {
-    if p.is_null() {
-        return 0;
-    }
-    (*p).latency() as u32
+    ffi_guard(0, || {
+        if p.is_null() {
+            return 0;
+        }
+        unsafe { (*p).latency() as u32 }
+    })
 }
 
 // ---------------------------------------------------------------- DSP 块
@@ -127,26 +155,28 @@ pub unsafe extern "C" fn salt_dsp_process_block(
     frames: u32,
     ch: u32,
 ) -> i32 {
-    if cfg.is_null() || ch == 0 || ch > 16 {
-        return -1;
-    }
-    if frames == 0 {
-        return 0;
-    }
-    if src.is_null() || dst.is_null() {
-        return -1;
-    }
-    let n = frames as usize;
-    let total = match n.checked_mul(ch as usize) {
-        Some(v) => v,
-        None => return -1,
-    };
-    let input = std::slice::from_raw_parts(src, total);
-    let output = std::slice::from_raw_parts_mut(dst, total);
-    match dsp::process_block(&mut *cfg, input, output, n, ch as usize) {
-        Ok(()) => 0,
-        Err(code) => code,
-    }
+    ffi_guard(-1, || {
+        if cfg.is_null() || ch == 0 || ch > 16 {
+            return -1;
+        }
+        if frames == 0 {
+            return 0;
+        }
+        if src.is_null() || dst.is_null() {
+            return -1;
+        }
+        let n = frames as usize;
+        let total = match n.checked_mul(ch as usize) {
+            Some(v) => v,
+            None => return -1,
+        };
+        let input = unsafe { std::slice::from_raw_parts(src, total) };
+        let output = unsafe { std::slice::from_raw_parts_mut(dst, total) };
+        match dsp::process_block(unsafe { &mut *cfg }, input, output, n, ch as usize) {
+            Ok(()) => 0,
+            Err(code) => code,
+        }
+    })
 }
 
 // ---------------------------------------------------------------- 响度 / 真峰扫描
@@ -160,23 +190,9 @@ pub unsafe extern "C" fn salt_loudness_scan(
     out_blocks: *mut f64,
     max_blocks: usize,
 ) -> isize {
-    if path.is_null() || out.is_null() {
-        return -1;
-    }
-    let Ok(p) = std::ffi::CStr::from_ptr(path).to_str() else {
-        return -1;
-    };
-    match loudness::measure_file(p) {
-        Ok((st, blocks)) => {
-            *out = st;
-            if !out_blocks.is_null() && max_blocks > 0 {
-                let n = blocks.len().min(max_blocks);
-                std::ptr::copy_nonoverlapping(blocks.as_ptr(), out_blocks, n);
-            }
-            blocks.len() as isize
-        }
-        Err(_) => -1,
-    }
+    ffi_guard(-1, || {
+        unsafe { loudness_scan_impl(path, 0.0, 0.0, out, out_blocks, max_blocks) }
+    })
 }
 
 // ---------------------------------------------------------------- 流事实探针
@@ -185,19 +201,21 @@ pub unsafe extern "C" fn salt_loudness_scan(
 /// 返回 0 成功；负值失败（格式不支持或文件损坏，调用方回退 ffmpeg 摘要）。
 #[no_mangle]
 pub unsafe extern "C" fn salt_probe_file(path: *const c_char, out: *mut DecInfo) -> i32 {
-    if path.is_null() || out.is_null() {
-        return -1;
-    }
-    let Ok(p) = std::ffi::CStr::from_ptr(path).to_str() else {
-        return -1;
-    };
-    match decode::probe_file(p) {
-        Some(info) => {
-            *out = info;
-            0
+    ffi_guard(-1, || {
+        if path.is_null() || out.is_null() {
+            return -1;
         }
-        None => -1,
-    }
+        let Ok(p) = (unsafe { std::ffi::CStr::from_ptr(path).to_str() }) else {
+            return -1;
+        };
+        match decode::probe_file(p) {
+            Some(info) => {
+                unsafe { *out = info };
+                0
+            }
+            None => -1,
+        }
+    })
 }
 
 // ---------------------------------------------------------------- 打包 / 抖动
@@ -215,14 +233,81 @@ pub unsafe extern "C" fn salt_pack_pcm_f64(
     dst: *mut u8,
     cap: usize,
 ) -> i64 {
-    if (samples > 0 && (src.is_null() || dst.is_null())) || samples > (1u64 << 40) {
+    ffi_guard(-1, || {
+        if (samples > 0 && (src.is_null() || dst.is_null())) || samples > (1u64 << 40) {
+            return -1;
+        }
+        let n = samples as usize;
+        let input = unsafe { std::slice::from_raw_parts(src, n) };
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, cap) };
+        match pack::pack_f64(input, bits, container, dither != 0, out) {
+            Ok(written) => written as i64,
+            Err(code) => code as i64,
+        }
+    })
+}
+
+unsafe fn loudness_scan_impl(
+    path: *const std::os::raw::c_char,
+    start_sec: f64,
+    end_sec: f64,
+    out: *mut LoudnessStats,
+    out_blocks: *mut f64,
+    max_blocks: usize,
+) -> isize {
+    if path.is_null() || out.is_null() {
         return -1;
     }
-    let n = samples as usize;
-    let input = std::slice::from_raw_parts(src, n);
-    let out = std::slice::from_raw_parts_mut(dst, cap);
-    match pack::pack_f64(input, bits, container, dither != 0, out) {
-        Ok(written) => written as i64,
-        Err(code) => code as i64,
+    let Ok(p) = std::ffi::CStr::from_ptr(path).to_str() else {
+        return -1;
+    };
+    match loudness::measure_file_range(p, start_sec, end_sec) {
+        Ok((st, blocks)) => {
+            *out = st;
+            if !out_blocks.is_null() && max_blocks > 0 {
+                let n = blocks.len().min(max_blocks);
+                std::ptr::copy_nonoverlapping(blocks.as_ptr(), out_blocks, n);
+            }
+            blocks.len() as isize
+        }
+        Err(_) => -1,
+    }
+}
+
+/// 区间响度/真峰扫描（CUE 分轨等精确片段）：start_sec/end_sec 为源文件内秒数，end_sec<=start_sec 表示到文件尾。
+#[no_mangle]
+pub unsafe extern "C" fn salt_loudness_scan_range(
+    path: *const std::os::raw::c_char,
+    start_sec: f64,
+    end_sec: f64,
+    out: *mut LoudnessStats,
+    out_blocks: *mut f64,
+    max_blocks: usize,
+) -> isize {
+    ffi_guard(-1, || {
+        unsafe { loudness_scan_impl(path, start_sec, end_sec, out, out_blocks, max_blocks) }
+    })
+}
+
+#[cfg(test)]
+mod ffi_tests {
+    use super::*;
+
+    #[test]
+    fn ffi_guard_contains_panic_and_recovers() {
+        let rc: i32 = ffi_guard(-1, || -> i32 { panic!("simulated malformed media panic") });
+        assert_eq!(rc, -1);
+        let ok: i32 = ffi_guard(-1, || 42);
+        assert_eq!(ok, 42);
+    }
+
+    #[test]
+    fn null_and_bad_args_return_errors_without_crash() {
+        unsafe {
+            assert_eq!(salt_limiter_latency(std::ptr::null()), 0);
+            assert_eq!(salt_probe_file(std::ptr::null(), std::ptr::null_mut()), -1);
+            assert_eq!(salt_loudness_scan_range(
+                std::ptr::null(), 0.0, 1.0, std::ptr::null_mut(), std::ptr::null_mut(), 0), -1);
+        }
     }
 }

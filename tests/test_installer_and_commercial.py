@@ -34,6 +34,22 @@ class TestInstallerScript(unittest.TestCase):
     def test_version_matches_package_version(self):
         self.assertIn(f'#define AppVersion "{__version__}"', self.iss)
 
+    def test_corresponding_source_offer_and_license_texts_shipped(self):
+        for name in ("MPL-2.0.txt", "GPL-2.0.txt", "GPL-3.0.txt", "MIT.txt", "BSD-3-Clause.txt",
+                     "Apache-2.0.txt", "Zlib.txt", "PSF-Python.txt"):
+            f = ROOT / "licenses" / name
+            self.assertTrue(f.is_file() and f.stat().st_size > 500, name)
+        src = (ROOT / "SOURCE.txt").read_text(encoding="utf-8")
+        self.assertIn("symphonia/0.5.5/download", src)
+        self.assertIn("ffmpeg-7.1.tar.xz", src)
+        self.assertIn("GyanD/codexffmpeg", src)
+        ps1 = (ROOT / "packaging/build_portable.ps1").read_text(encoding="utf-8")
+        self.assertIn('"SOURCE.txt"', ps1)
+        self.assertIn('"licenses"', ps1)
+        cargo = (ROOT / "native/salt-audio/Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn('panic = "unwind"', cargo)
+        self.assertNotIn('panic = "abort"', cargo)
+
     def test_per_user_install_and_modern_associations_no_userchoice_hack(self):
         self.assertIn("PrivilegesRequired=lowest", self.iss)
         self.assertIn("DefaultDirName={localappdata}\\Programs\\LuHuiMusic", self.iss)

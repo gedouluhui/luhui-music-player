@@ -35,7 +35,7 @@ LuHui音乐播放器 以 **GNU General Public License v3.0** 发布（见 `LICEN
 ## Rust 音频核心（`native/salt-audio/` → `sp/bin/salt_audio.dll`）
 
 DSP、限幅、量化/抖动、重采样与封装代码为本项目原创（GPL-3.0-only），无外部依赖；
-原生解码使用下列 Rust crate（`Cargo.lock` 锁定版本，源码随 crates.io 可获取）：
+原生解码使用下列 Rust crate（`Cargo.lock` 锁定版本；每个 crate 的固定版本源码归档 URL 见随包 `SOURCE.txt`，许可文本见 `licenses/`）：
 
 | 组件 | 版本 | 许可 | 说明 |
 |---|---|---|---|
@@ -55,9 +55,16 @@ DSP、限幅、量化/抖动、重采样与封装代码为本项目原创（GPL-
 
 ## FFmpeg
 
-本仓库**不提交** FFmpeg 可执行文件。`imageio-ffmpeg` 在安装时提供一份运行时构建，
-其许可取决于该构建的编译选项：LGPL 2.1+ 或 GPL 2+。分发打包产物前请核对该构建的
-`--enable-gpl` 等选项，并随包附带对应许可文本与源码获取方式。
+本仓库**不提交** FFmpeg 可执行文件。随便携版分发的 `imageio-ffmpeg` 运行时实测为
+`ffmpeg 7.1-essentials_build-www.gyan.dev`（`--enable-gpl --enable-version3 --enable-static`，含 libx264/libx265 等 GPL 组件，
+**整体按 GPL-3.0-or-later 提供**）。它以**独立子进程**方式被调用，通过 stdin/stdout 管道交换音频数据。
+
+- 许可文本：本包 `LICENSE` 与 `licenses/GPL-3.0.txt`（其余依赖许可文本见 `licenses/`）。
+- 对应源码与构建脚本获取方式：见本包根目录 `SOURCE.txt`（FFmpeg n7.1 官方源码归档、gyan 构建脚本仓库与对应版本说明）。
+- 闭源商业路线说明：若未来改为闭源授权销售，本组件与 `mutagen`（GPL-2.0+）须按 `docs/commercial-release.md`
+  的路线 B 替换/解耦；当前 GPL-3.0 开源路线下收费销售已满足 GPL 合规要求。
+- MPL-2.0 提示：Symphonia 0.5.5 为 MPL-2.0（未修改上游文件），许可全文见 `licenses/MPL-2.0.txt`，
+  对应 crate 源码归档链接见 `SOURCE.txt`。
 
 ## 字体与美术
 

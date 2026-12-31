@@ -214,6 +214,13 @@ impl ChannelMeter {
         self.ring_pos = (self.ring_pos + 1) % self.ring.len();
     }
 
+    /// 段首预滚预热：只推进 K 加权滤波器状态，不计入积分功率环与真峰。
+    #[inline]
+    fn push_warmup(&mut self, x: f32) {
+        let xv = if x.is_finite() { x as f64 } else { 0.0 };
+        let _ = self.k2.run(self.k1.run(xv));
+    }
+
     #[inline]
     fn weighted_power(&self) -> f64 {
         self.weight * (self.sum_sq / self.ring.len() as f64).max(0.0)
@@ -288,7 +295,13 @@ fn ts_to_frames(ts: u64, tb: TimeBase, sr: u32) -> i64 {
     (secs * sr as f64).round() as i64
 }
 
-pub fn measure_file(path: &str) -> Result<(LoudnessStats, Vec<f64>), String> {
+/// `start_sec > 0` 或 `end_sec > start_sec` 时测量源文件的精确时间段（250ms 预滚收敛 K 加权滤波器）。
+/// `end_sec <= start_sec` 表示测到文件尾（仍尊重 edit list 的 present_total）。
+pub fn measure_file_range(
+    path: &str,
+    start_sec: f64,
+    end_sec: f64,
+) -> Result<(LoudnessStats, Vec<f64>), String> {
     let p = Path::new(path);
     if !p.is_file() {
         return Err("file not found".into());
@@ -343,7 +356,47 @@ pub fn measure_file(path: &str) -> Result<(LoudnessStats, Vec<f64>), String> {
     }
     let time_base = params.time_base.unwrap_or_else(|| TimeBase::new(1, src_rate.max(1)));
     let mut skip_frames = 0u64;
-    if edit_start > 0 {
+    let start_s = if start_sec.is_finite() && start_sec > 0.0 { start_sec } else { 0.0 };
+    let range_active = start_s > 0.0 || (end_sec.is_finite() && end_sec > start_s && end_sec > 0.0);
+    let mut warm_remaining: u64 = 0;
+    if range_active {
+        if src_rate == 0 {
+            return Err("range loudness needs src_rate".into());
+        }
+        let start_f = (start_s * src_rate as f64).round().max(0.0) as u64;
+        let end_f = if end_sec.is_finite() && end_sec > start_s {
+            (end_sec * src_rate as f64).round().max(start_f as f64) as u64
+        } else {
+            u64::MAX
+        };
+        let out_frames = end_f.saturating_sub(start_f).min(present_total.unwrap_or(u64::MAX));
+        present_total = Some(out_frames.max(1));
+        let pre_f = (src_rate as u64) / 4; // 250ms K 滤波器预滚
+        let pre_start_f = start_f.saturating_sub(pre_f);
+        let seek_target_file = edit_start.saturating_add(pre_start_f);
+        let mut cur_pres = 0u64;
+        if seek_target_file > 0 || edit_start > 0 {
+            let time = Time::new(seek_target_file / src_rate as u64,
+                                 (seek_target_file % src_rate as u64) as f64 / src_rate as f64);
+            let seeked = format
+                .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) })
+                .map_err(|e| format!("seek: {e}"))?;
+            let actual = ts_to_frames(seeked.actual_ts, time_base, src_rate).max(0) as u64;
+            cur_pres = actual.saturating_sub(edit_start);
+            // 粗 seek  overshoot 越过段首（超出预滚起点）时回退到 0 精确跳帧，保证区间起点不漂移
+            if cur_pres > start_f {
+                let t0 = Time::new(0, 0.0);
+                let s0 = format
+                    .seek(SeekMode::Accurate, SeekTo::Time { time: t0, track_id: Some(track_id) })
+                    .map_err(|e| format!("seek0: {e}"))?;
+                let a0 = ts_to_frames(s0.actual_ts, time_base, src_rate).max(0) as u64;
+                cur_pres = a0.saturating_sub(edit_start);
+            }
+        }
+        let skip_total = start_f.saturating_sub(cur_pres);
+        warm_remaining = skip_total.min(pre_f);
+        skip_frames = skip_total - warm_remaining;
+    } else if edit_start > 0 {
         if src_rate == 0 {
             return Err("mp4 needs src_rate".into());
         }
@@ -358,7 +411,7 @@ pub fn measure_file(path: &str) -> Result<(LoudnessStats, Vec<f64>), String> {
     let mut decoder = symphonia::default::get_codecs()
         .make(&params, &DecoderOptions::default())
         .map_err(|e| format!("decoder: {e}"))?;
-    if edit_start > 0 {
+    if edit_start > 0 || (range_active && skip_frames > 0) {
         decoder.reset();
     }
 
@@ -443,6 +496,21 @@ pub fn measure_file(path: &str) -> Result<(LoudnessStats, Vec<f64>), String> {
         }
         if count == 0 {
             continue;
+        }
+        if warm_remaining > 0 {
+            let w = (warm_remaining as usize).min(count);
+            for f in offset..(offset + w) {
+                let row = &data[f * pkt_ch..(f + 1) * pkt_ch];
+                for (c, m) in meters.iter_mut().enumerate() {
+                    m.push_warmup(row[c]);
+                }
+            }
+            offset += w;
+            count -= w;
+            warm_remaining -= w as u64;
+            if count == 0 {
+                continue;
+            }
         }
         for f in offset..(offset + count) {
             if let Some(total) = present_total {

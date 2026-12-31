@@ -2,6 +2,21 @@
 
 所有显著变更记录在此。版本遵循 SemVer。
 
+## [1.7.1] - 2027-01-01
+
+### 可靠性（Rust FFI 崩溃隔离）
+- `salt_audio.dll` 移除 release `panic = "abort"`，恢复 unwind 并在全部 12 个既有 C ABI 导出 + 新增区间响度导出上统一 `ffi_guard`（`catch_unwind` + 单行紧凑 panic hook）：损坏/畸形媒体触发 Symphonia 或内部代码 panic 时只返回错误码并走既有 FFmpeg 回退，绝不直接终止整个播放器进程。
+- 新增 Rust 单测覆盖 panic 拦截恢复与空指针参数安全返回。
+
+### 音质功能（CUE 分轨 ReplayGain 2.0）
+- 原生响度核心新增 `salt_loudness_scan_range` / `measure_file_range`：精确 seek + 250 ms K 加权预滚（预滚只推进滤波器不进积分功率与真峰），输出严格限定 `[start_offset, end_offset)`。
+- 后台响度扫描不再排除 `is_cue=1` 虚拟分轨：逐曲精确测量分轨区间写入 `replaygain_track_gain/peak`，同一 CUE 的分轨合并 100ms 块功率做 BS.1770 双门控写入统一 `replaygain_album_gain/peak`（与 foobar2000 的 track+album gain 口径一致）。原生不支持的分轨编码宁可跳过也不拿整轨响度冒充。
+- 实测 Rust 区间 LUFS 与 ffmpeg `atrim` 精确采样帧裁剪结果误差 < 0.05 LU（区间边界非整秒亦验证）。
+
+### 商业合规（许可文本与源码获取随包交付）
+- 新增 `licenses/` 标准许可全文目录（MPL-2.0、GPL-2.0、GPL-3.0、MIT、BSD-2/3-Clause、Apache-2.0、Zlib、ISC、Python PSF）与根目录 `SOURCE.txt`（本项目精确 commit 获取方式、Symphonia 全部 crate 固定版本源码归档 URL、FFmpeg n7.1 源码与 gyan 构建脚本来源），随便携包与 Inno Setup 安装包分发并纳入 `manifest.json` SHA256 校验与 `portable.REQUIRED`。
+- 修正 `THIRD_PARTY_NOTICES.md` 中 FFmpeg 许可描述为实测 GPLv3 构建事实（原「LGPL 2.1+ 或 GPL 2+」模板话术已替换为精确构建与源码链接说明）。
+
 ## [1.7.0] - 2027-01-01
 
 面向「能直接卖钱的商业桌面播放器」的四项硬能力升级（1.6.0 的真无缝接龙、ReplayGain 2.0 扫描、M3U 导入、413 排干全部保留）。

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.7.0",
+    [string]$Version = "1.7.1",
     [Parameter(Mandatory = $true)]
     [string]$PythonDir,
     [string]$OutputRoot = "dist",
@@ -65,7 +65,12 @@ if ($HadPip) {
 }
 Copy-Item (Join-Path $Root "LICENSE") $Stage
 Copy-Item (Join-Path $Root "THIRD_PARTY_NOTICES.md") $Stage
+Copy-Item (Join-Path $Root "SOURCE.txt") $Stage
 Copy-Item (Join-Path $Root "README.md") $Stage
+Copy-Item (Join-Path $Root "licenses") (Join-Path $Stage "licenses") -Recurse -Force
+foreach ($Rel in @("LICENSE", "THIRD_PARTY_NOTICES.md", "SOURCE.txt", "licenses/MPL-2.0.txt", "licenses/GPL-2.0.txt")) {
+    if (-not (Test-Path (Join-Path $Stage $Rel))) { throw "缺少随包许可/源码说明文件：$Rel" }
+}
 
 $PackagedPython = Join-Path $Backend "python/python.exe"
 & $PackagedPython -m pip --version | Out-Null

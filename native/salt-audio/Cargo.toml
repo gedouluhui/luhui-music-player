@@ -1,6 +1,6 @@
 [package]
 name = "salt-audio"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2021"
 description = "LuHui Music real-time DSP core: 10-band EQ, true-peak limiter, dither and PCM packing"
 license = "GPL-3.0-only"
@@ -17,5 +17,6 @@ crate-type = ["cdylib"]
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
+# FFI 边界全部经 catch_unwind 兜底：恶意/损坏媒体触发的解析 panic 只返回错误码，绝不 abort 整个播放器进程。
+panic = "unwind"
 strip = "symbols"

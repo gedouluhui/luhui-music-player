@@ -730,16 +730,18 @@ pub unsafe extern "C" fn salt_dec_open(
     target_rate: u32,
     target_ch: u32,
 ) -> *mut NativeDecoder {
-    if path.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(path_str) = std::ffi::CStr::from_ptr(path).to_str() else {
-        return std::ptr::null_mut();
-    };
-    match NativeDecoder::open(path_str, start_sec, target_rate, target_ch) {
-        Ok(dec) => Box::into_raw(Box::new(dec)),
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::ffi_guard(std::ptr::null_mut(), || {
+        if path.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(path_str) = std::ffi::CStr::from_ptr(path).to_str() else {
+            return std::ptr::null_mut();
+        };
+        match NativeDecoder::open(path_str, start_sec, target_rate, target_ch) {
+            Ok(dec) => Box::into_raw(Box::new(dec)),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
 }
 
 #[no_mangle]
@@ -748,44 +750,52 @@ pub unsafe extern "C" fn salt_dec_read(
     dst: *mut f32,
     max_frames: u32,
 ) -> i32 {
-    if dec.is_null() || (max_frames > 0 && dst.is_null()) {
-        return -1;
-    }
-    let d = &mut *dec;
-    let n = max_frames as usize;
-    let total = match n.checked_mul(d.dst_ch) {
-        Some(v) => v,
-        None => return -1,
-    };
-    let out = std::slice::from_raw_parts_mut(dst, total);
-    match d.read(out, n) {
-        Ok(f) => f as i32,
-        Err(code) => code,
-    }
+    crate::ffi_guard(-1, || {
+        if dec.is_null() || (max_frames > 0 && dst.is_null()) {
+            return -1;
+        }
+        let d = unsafe { &mut *dec };
+        let n = max_frames as usize;
+        let total = match n.checked_mul(d.dst_ch) {
+            Some(v) => v,
+            None => return -1,
+        };
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, total) };
+        match d.read(out, n) {
+            Ok(f) => f as i32,
+            Err(code) => code,
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn salt_dec_info(dec: *const NativeDecoder, out: *mut DecInfo) -> i32 {
-    if dec.is_null() || out.is_null() {
-        return -1;
-    }
-    *out = (*dec).info();
-    0
+    crate::ffi_guard(-1, || {
+        if dec.is_null() || out.is_null() {
+            return -1;
+        }
+        unsafe { *out = (*dec).info() };
+        0
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn salt_dec_last_error(dec: *const NativeDecoder) -> *const c_char {
-    if dec.is_null() {
-        return b"\0".as_ptr() as *const c_char;
-    }
-    (*dec).last_error()
+    crate::ffi_guard(b"\0".as_ptr() as *const c_char, || {
+        if dec.is_null() {
+            return b"\0".as_ptr() as *const c_char;
+        }
+        unsafe { (*dec).last_error() }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn salt_dec_free(dec: *mut NativeDecoder) {
-    if !dec.is_null() {
-        drop(Box::from_raw(dec));
-    }
+    crate::ffi_guard((), || {
+        if !dec.is_null() {
+            unsafe { drop(Box::from_raw(dec)); }
+        }
+    });
 }
 
 // 只读查询（单测/诊断用）

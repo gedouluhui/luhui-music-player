@@ -1,0 +1,45 @@
+LuHui Music Player — Corresponding Source & Third-Party Source Access (GPL-3.0 / MPL-2.0)
+====================================================================================================
+
+1. LuHui Music Player complete corresponding source (GPL-3.0-only, matching this binary build)
+   - Official repository: https://github.com/gedouluhui/luhui-music-player
+   - Exact commit: see LuHuiMusic.exe ProductVersion suffix (`1.7.1+<commit>`) and manifest.json.
+     Retrieve that exact tree with:
+         git clone https://github.com/gedouluhui/luhui-music-player.git
+         git checkout <commit-from-ProductVersion>
+   - Build instructions are in README.md (`packaging/build_portable.ps1`, `packaging/build_installer.ps1`)
+     and the complete build scripts are included in that repository checkout.
+
+2. Symphonia 0.5.5 (MPL-2.0, unmodified upstream crates statically linked into salt_audio.dll)
+   - Exact crate source archives (immutable `.crate` files on crates.io):
+       https://crates.io/api/v1/crates/symphonia/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-core/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-bundle-flac/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-bundle-mp3/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-codec-aac/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-codec-alac/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-codec-pcm/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-codec-vorbis/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-format-isomp4/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-format-ogg/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-format-riff/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-metadata/0.5.5/download
+       https://crates.io/api/v1/crates/symphonia-utils-xiph/0.5.5/download
+   - Symphonia MPL-2.0 license text: `licenses/MPL-2.0.txt` in this package.
+   - No Symphonia source file was modified by this project; modifications to our own code are covered
+     by GPL-3.0 and available from the repository above.
+
+3. FFmpeg 7.1 runtime (`imageio_ffmpeg` bundled `ffmpeg-win-x86_64-v7.1.exe`, invoked as a separate process)
+   - Build: `7.1-essentials_build-www.gyan.dev`, configured with `--enable-gpl --enable-version3 --enable-static`.
+   - License: GNU GPL version 3 or later (full text in `LICENSE` and `licenses/GPL-3.0.txt`).
+   - Exact upstream source of FFmpeg n7.1:
+       https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz
+       https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.tar.gz
+   - Build scripts / configuration used by gyan.dev for this build:
+       https://github.com/GyanD/codexffmpeg
+       https://www.gyan.dev/ffmpeg/builds/
+
+4. License texts directory
+   - `licenses/` contains the standard license texts (GPL-2.0, GPL-3.0, MPL-2.0, MIT, BSD-2-Clause,
+     BSD-3-Clause, Apache-2.0, Zlib, ISC, PSF-Python). Python package-specific copyright notices are
+     additionally shipped inside each package's `.dist-info` directory under `backend/python/Lib/site-packages/`.

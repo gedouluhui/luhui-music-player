@@ -149,6 +149,14 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.salt_loudness_scan.restype = ctypes.c_int64
     lib.salt_loudness_scan.argtypes = [ctypes.c_char_p, ctypes.POINTER(LoudnessStats),
                                       ctypes.POINTER(ctypes.c_double), ctypes.c_size_t]
+    try:
+        lib.salt_loudness_scan_range.restype = ctypes.c_int64
+        lib.salt_loudness_scan_range.argtypes = [
+            ctypes.c_char_p, ctypes.c_double, ctypes.c_double,
+            ctypes.POINTER(LoudnessStats),
+            ctypes.POINTER(ctypes.c_double), ctypes.c_size_t]
+    except AttributeError:
+        pass  # 旧版 DLL 无区间接口时 CUE 分轨响度回退跳过（不报错）
 
 
 def _load() -> Optional[ctypes.CDLL]:
@@ -506,6 +514,46 @@ def loudness_file(path: str, duration_hint: float = 0.0):
             arr = np.empty(cap, dtype=np.float64)
             rc = int(lib.salt_loudness_scan(
                 str(path).encode("utf-8"), ctypes.byref(st),
+                arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), cap))
+            if rc < 0:
+                return None
+            if rc > cap:
+                cap = rc + 64
+                continue
+            import math as _m
+            tp_lin = float(st.true_peak)
+            return {
+                "lufs": float(st.lufs),
+                "true_peak": tp_lin,
+                "true_peak_db": 20.0 * _m.log10(max(tp_lin, 1e-12)),
+                "rate": int(st.rate),
+                "channels": int(st.channels),
+                "blocks": arr[:rc].copy(),
+            }
+        return None
+    except Exception:
+        return None
+
+
+def loudness_file_range(path: str, start_sec: float = 0.0, end_sec: float = 0.0,
+                        duration_hint: float = 0.0):
+    """源文件内 [start_sec, end_sec) 区间的 EBU R128 响度 + 4× 真峰（CUE 分轨用，250ms 预滚收敛滤波器）。
+
+    返回结构与 `loudness_file` 相同；DLL 不支持区间接口或解码失败时返回 None。
+    """
+    lib = available()
+    if lib is None or not hasattr(lib, "salt_loudness_scan_range"):
+        return None
+    try:
+        s0 = max(0.0, float(start_sec or 0.0))
+        e0 = float(end_sec or 0.0)
+        dur = (e0 - s0) if e0 > s0 else max(0.0, float(duration_hint or 0.0))
+        cap = int(max(4000, min(200000, (dur + 30.0) * 10.0 + 500.0)))
+        for _ in range(2):
+            st = LoudnessStats()
+            arr = np.empty(cap, dtype=np.float64)
+            rc = int(lib.salt_loudness_scan_range(
+                str(path).encode("utf-8"), s0, e0, ctypes.byref(st),
                 arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), cap))
             if rc < 0:
                 return None

@@ -152,6 +152,71 @@ class TestLoudnessScanEndToEnd(unittest.TestCase):
             time.sleep(0.05)
 
 
+    @unittest.skipUnless(audio_rs.available() is not None and FF, "rust dll or ffmpeg missing")
+    def test_cue_tracks_get_exact_segment_track_gain_and_album_gain(self):
+        import time as _time
+        sr = 48000
+        segs = [(-26, 0.0, 4.0), (-16, 4.0, 8.0), (-6, 8.0, 12.0)]
+        flac = os.path.join(self.tmp.name, "cue_album.flac")
+        # 用 Python 直接生成三段不同电平的 997Hz 正弦拼接，避免滤镜误差
+        import numpy as _np
+        t = _np.arange(sr * 12, dtype=_np.float64) / sr
+        env = _np.zeros_like(t)
+        for db_att, a, b in segs:
+            env[(t >= a) & (t < b)] = 0.5 * (10.0 ** (db_att / 20.0)) / 0.5
+        pcm = (env * _np.sin(2 * _np.pi * 997.0 * t)).astype(_np.float32)
+        stereo = _np.stack([pcm, pcm], axis=1)
+        r = subprocess.run([FF, "-v", "error", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "2",
+                            "-i", "pipe:0", "-c:a", "flac", flac],
+                           input=stereo.tobytes(), capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+
+        # 区间接口精度对照 ffmpeg 精确输出侧 -ss/-to
+        r_mid = audio_rs.loudness_file_range(flac, 4.0, 8.0, 4.0)
+        self.assertIsNotNone(r_mid)
+        # atrim 按精确采样帧裁剪（避免 ffmpeg -ss 输出丢弃语义把前段算进滤波器），用 [ ] 兼容 shell 转义
+        af = "atrim=start_sample=192000:end_sample=384000,asetpts=PTS-STARTPTS,ebur128=peak=true"
+        ff_mid = subprocess.run(
+            [FF, "-nostats", "-hide_banner", "-i", flac, "-af", af, "-f", "null", "-"],
+            capture_output=True, text=True, timeout=60).stderr.split("Summary:")[-1]
+        fl_mid = float(re.findall(r"I:[ ]+([-0-9.]+)[ ]+LUFS", ff_mid)[-1])
+        self.assertAlmostEqual(r_mid["lufs"], fl_mid, delta=0.2)
+
+        now = _time.time()
+        ids = []
+        for i, (db_att, a, b) in enumerate(segs, 1):
+            vp = "%s#cue=%d" % (flac, i)
+            db.write(
+                "INSERT INTO tracks (path, source_path, cue_path, is_cue, start_offset, end_offset, "
+                "duration, title, artist, album, album_artist, track_no, disc_no, size, mtime, ctime, "
+                "added_at, updated_at, missing) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)",
+                (vp, flac, flac.replace(".flac", ".cue"), 1, a, b, b - a, "T%d" % i,
+                 "Artist", "CueAlbum", "Artist", i, 1, 100, 1.0, 1.0, now, now))
+            row = db.query("SELECT id FROM tracks WHERE path=?", (vp,))[0]
+            ids.append(int(row["id"]))
+
+        st = loudness.start_scan(ids=ids, force=True)
+        self.assertTrue(st.get("ok"), st)
+        for _ in range(100):
+            if not loudness.status().get("running"):
+                break
+            _time.sleep(0.1)
+        self.assertFalse(loudness.status().get("running"))
+        rows = db.query(
+            "SELECT id, replaygain_track_gain, replaygain_album_gain FROM tracks WHERE id IN (%s) ORDER BY track_no"
+            % ",".join(str(i) for i in ids))
+        self.assertTrue(all(r["replaygain_track_gain"] is not None for r in rows), rows)
+        gains = [float(r["replaygain_track_gain"]) for r in rows]
+        # 三个分轨响度递增约 10dB/10dB ⇒ track gain 递减，且中间轨 gain ≈ -18 - (-16 - 0.691) ≈ +1.31
+        self.assertGreater(gains[0], gains[1] + 5.0, gains)
+        self.assertGreater(gains[1], gains[2] + 5.0, gains)
+        self.assertAlmostEqual(gains[1], -18.0 - r_mid["lufs"], delta=0.3)
+        # 同一张 CUE 的所有分轨共享同一个精确专辑增益（来自拼接块功率门控）
+        agains = {round(float(r["replaygain_album_gain"]), 2) for r in rows}
+        self.assertEqual(len(agains), 1, rows)
+
+
+
 class TestReplayGainHttpRoutes(unittest.TestCase):
     """真实 HTTP 层路由验证：GET/POST /api/replaygain/scan 与 POST /cancel 都不能 404 或串进 GET。"""
 

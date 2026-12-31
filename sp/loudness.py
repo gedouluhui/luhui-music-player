@@ -51,10 +51,38 @@ def cancel_scan() -> Dict[str, Any]:
 
 
 def _measure_one(row: Dict[str, Any]) -> Dict[str, Any]:
-    path = str(row.get("path") or "")
+    is_cue = bool(row.get("is_cue"))
+    path = str((row.get("source_path") if is_cue else row.get("path")) or "")
     tid = int(row["id"])
     if not path or not os.path.isfile(path):
         return {"id": tid, "ok": False, "skip": True}
+    if is_cue:
+        # CUE 虚拟分轨：只测 [start_offset, end_offset) 精确片段；专辑按 CUE 单聚合，
+        # 块功率拼接后做 BS.1770 双门控得到与整轨一致的专辑响度（foobar2000 式 track+album gain）。
+        s0 = max(0.0, float(row.get("start_offset") or 0.0))
+        e0 = float(row.get("end_offset") or 0.0)
+        dur_hint = (e0 - s0) if e0 > s0 else float(row.get("duration") or 0.0)
+        info = None
+        try:
+            info = audio_rs.loudness_file_range(path, s0, e0, dur_hint)
+        except Exception:
+            info = None
+        if not info or not np.isfinite(info.get("lufs", float("nan"))):
+            # 原生不支持的编码绝不拿整文件响度冒充分轨响度
+            return {"id": tid, "ok": False, "skip": False}
+        lufs = float(info["lufs"])
+        peak = float(info.get("true_peak") or 0.0)
+        if lufs <= -70.0 or not math.isfinite(lufs):
+            return {"id": tid, "ok": False, "skip": False}
+        gain = max(-24.0, min(24.0, REFERENCE_LUFS - lufs))
+        b = info.get("blocks")
+        blocks = np.asarray(b, dtype=np.float64) if b is not None and len(b) else None
+        ckey = str(row.get("cue_path") or path).strip().lower()
+        return {
+            "id": tid, "ok": True, "lufs": round(lufs, 3), "gain": round(gain, 2),
+            "peak": round(max(0.0, peak), 6), "blocks": blocks,
+            "album_key": ("cue", ckey),
+        }
     info = None
     try:
         info = audio_rs.loudness_file(path, float(row.get("duration") or 0.0))
@@ -227,8 +255,9 @@ def start_scan(ids: Optional[List[int]] = None, force: bool = False,
         if _JOB.get("running"):
             return {"ok": False, "error": "响度扫描正在进行中", **status()}
         all_rows = [dict(r) for r in db.query(
-            "SELECT id, path, title, artist, album, album_artist, duration, "
-            "replaygain_track_gain FROM tracks WHERE COALESCE(missing,0)=0 AND COALESCE(is_cue,0)=0 "
+            "SELECT id, path, source_path, cue_path, start_offset, end_offset, is_cue, "
+            "title, artist, album, album_artist, duration, "
+            "replaygain_track_gain FROM tracks WHERE COALESCE(missing,0)=0 "
             "ORDER BY lower(COALESCE(album_artist, artist, '')), "
             "lower(COALESCE(album, '')), COALESCE(disc_no,0), COALESCE(track_no,0), id"
         )]
