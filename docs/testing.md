@@ -117,6 +117,21 @@ python -m unittest discover -s tests -p "test_m3u_import.py"
 - 响度扫描：Rust 测量与 `ffmpeg ebur128=peak=true` 在立体声/单声道/多采样率/粉噪/AAC 下对齐；端到端扫描给出随电平单调变化的增益（10 dB 电平差对应约 10 dB 增益差）与一致专辑增益，`_replaygain_db` 正确读取。
 - M3U：UTF-8/GB18030/UTF-16 编码与 BOM、相对路径/`file://`/`#EXTINF`、去重与重名自动加序号；导入接口不提供服务端任意文件读取。
 
+## 1.7.0 CUE 分轨、外部文件拉起、频谱与安装/许可门禁回归
+
+```bash
+python tools/test_audioplay.py
+python -m unittest discover -s tests -p "test_cue_and_open.py"
+python -m unittest discover -s tests -p "test_spectrum_and_space.py"
+python -m unittest discover -s tests -p "test_installer_and_commercial.py"
+python tools/audit_commercial_licenses.py <便携包目录>
+```
+
+- 物理信号标尺：5 段频率分别为 200/400/600/800/1000 Hz 的正弦拼成 10 s FLAC，配 GBK 编码且 `FILE` 故意写成 `album.wav` 的 CUE（测试同名换后缀解析）：扫描后只有 5 首有效 CUE 分轨、原始大文件 `missing=1` 隐藏；重扫 ID 不变；删除 `.cue` 后大文件复活。第 2 轨单播样本与源 `[2s:4s]` 完全一致且主频 400 Hz；段 2 接龙段 3 的输出与源 `[2s:6s]` 连续切片在容差内一致（无缝分轨接龙）。
+- 外部文件直开：`/api/open_files` 打开曲库外 FLAC 得到负 ID 临时曲目、幂等同 ID、可直接 `POST /api/native {action:'play'}` 播放出声推进；`.cue` 直接展开 5 轨；第一轨/第二轨 WAV 流主频分别 200/400 Hz；`Range` 206 响应字节与完整流对应切片**逐字节相等**；越界 Range 返回 416。
+- 独占空间保护：自检泵测试用前 3 拍 `free_frames()=0` 的假流验证跳过了 3 次取数且环内帧减少量与 `consumed` 严格守恒；`ExclusiveStream.free_frames` 单测覆盖 `buffer-padding` 与下限 0。
+- 频谱与安装/许可：频谱 1 kHz 段高于 60 Hz 段、峰值帽 ≥ 柱高、流消失全零、bands 参数夹取；`.iss` 版本同步、无 `UserChoice` 篡改、卸载不清数据目录、扩展名与图标齐全；`build_installer.ps1` 与 `sign_package.ps1` 参数契约一致；许可审计能识别 mutagen GPL 与 ffmpeg `--enable-gpl` 并给出 `--strict-closed-source` 退出码 2/0。
+
 ## 验收纪律
 
 - 新行为先写失败测试，再实现。

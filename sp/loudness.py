@@ -228,7 +228,7 @@ def start_scan(ids: Optional[List[int]] = None, force: bool = False,
             return {"ok": False, "error": "响度扫描正在进行中", **status()}
         all_rows = [dict(r) for r in db.query(
             "SELECT id, path, title, artist, album, album_artist, duration, "
-            "replaygain_track_gain FROM tracks WHERE COALESCE(missing,0)=0 "
+            "replaygain_track_gain FROM tracks WHERE COALESCE(missing,0)=0 AND COALESCE(is_cue,0)=0 "
             "ORDER BY lower(COALESCE(album_artist, artist, '')), "
             "lower(COALESCE(album, '')), COALESCE(disc_no,0), COALESCE(track_no,0), id"
         )]

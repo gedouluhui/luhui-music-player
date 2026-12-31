@@ -2,6 +2,37 @@
 
 所有显著变更记录在此。版本遵循 SemVer。
 
+## [1.7.0] - 2027-01-01
+
+面向「能直接卖钱的商业桌面播放器」的四项硬能力升级（1.6.0 的真无缝接龙、ReplayGain 2.0 扫描、M3U 导入、413 排干全部保留）。
+
+### 独占输出空间保护与原生频谱呈现
+
+- **独占 WASAPI 满缓冲保护**：新增 `ExclusiveStream.free_frames()`（`GetBufferSize - GetCurrentPadding`），独占事件泵在每次 `_pull_locked` 取数前先检查设备缓冲是否有至少一个周期的空位；满缓冲时只跳过本拍取数（不记丢帧、不推进时钟、不先拉后丢），杜绝驱动偶发调度差异导致 `GetBuffer` 撞满抛错、进而把独占误判为「投递异常」回落到共享档。自检新增「满空间跳过时环内减少量与 consumed 严格守恒」断言；`tools/test_audioplay.py` 同时验证了无 `free_frames` 的旧测试替身完全不受影响。
+- **频谱升级（dB 标定 + 峰值保持）**：旧实现直接把环形缓冲未展开加 Hann 窗、按 mean/400 线性映射。现先按 `_spec_pos` 展开成连续时序再做 FFT，按窗函数相干增益归一到真实正弦幅值并换算 dBFS 映射到 `[-78, -12]` → `[0,1]`，配快起慢落平滑与峰值帽；暂停/流不在场立即精确归零；`/api/native/spectrum` 同时返回 `bands` 与 `peaks`（网页端沿用 `bands` 不变）。
+- **WinUI 原生频谱条**：此前后端一直算频谱，但原生壳完全没画。现在播放条质量徽标旁新增 `SpectrumCanvas`（24 根圆角柱 + 峰值帽，使用主题 Accent 色，65 ms 刷新、拖动无阻塞；暂停后平滑收零即停表，空闲零 HTTP 请求）。
+
+### CUE 整轨分轨（含分轨间样本级无缝）
+
+- 新增 `sp/cue.py`：支持 GBK/GB18030/UTF-8(BOM)/UTF-16 与 `CHARSET` 指令，引号内 `""` 转义，`mm:ss:ff`（75 帧/秒）精确换算，`INDEX 01` 分轨点、`INDEX 00` 预读跳过、多 `FILE` 分文件映射、非 AUDIO 轨（数据轨）跳过、曲目 `PERFORMER` 覆盖专辑 `PERFORMER`。针对国内无损库最常见情况——CUE 里 `FILE "album.wav"` 而磁盘实为 `album.flac`/`album.ape`——自动按同名换后缀解析。
+- **数据库增量迁移（不改 `user_version`，走既有 `_MIGRATIONS`）**：新增 `is_cue / source_path / cue_path / start_offset / end_offset` 列并纳入 `TRACK_COLUMNS`；`db.audio_file_path(t)` 统一取真实音频路径。分轨 `path` 用稳定的 `<真实路径>#cue=N` 合成唯一键（跨重扫 ID 不变，歌单/收藏引用不漂移），真实路径在 `source_path`。
+- **扫描器集成**：存在有效 CUE 时展开为分轨入库，把被覆盖的原始整轨大文件标 `missing=1`（非删除、列表不显示）；删除 CUE 后重扫大文件自动复活；CUE 解析失败则原大文件照常显示不丢歌。增量扫描按 `.cue` 自身的 mtime/size 跳过未变化项（纯 SQL 恢复清单）。新增 `audio_file_path` 对播放/暂停/继续/拖动/下一首/预挂/流事实/下混真峰的 `track_mismatch` 校验全部使用真实路径（修复分轨 seek/pause 因合成 path 比对失败被忽略的问题）。
+- **分轨精确区间播放与无缝接龙**：引擎 `play`/`queue_next` 增加 `start_offset`/`end_offset`（段内 `pos` 从 0 计、时长为分轨时长）；原生解码按剩余段帧数截断读取，FFmpeg 路径同时加 `-t` 与 Python 精确切帧；段 EOF 后接入既有单写者无缝驱动——同一专辑相邻分轨 PCM 严格连续（测试验证拼接波形等于源 FLAC `[2s:6s]` 连续切片）；段内 `seek` 按 `start_offset+pos` 重开并受段尾帧上限保护；跨段交棒同步更新段偏移使后续 seek 仍正确。
+- **浏览器档也能播 CUE 并精确拖动**：`/api/stream/<id>` 对分轨输出 16-bit PCM WAV（44 字节 RIFF 头带精确长度）并支持 HTTP `Range`（206/`Content-Range`/416）。优先走 Rust 原生解码按帧产出并加 50 ms 预滚（不越过段首）让重采样 FIR 滤波器收敛，保证任意 Range 返回的字节与完整流对应字节**逐字节相等**（修掉 FFmpeg `-ss` 输入快搜落在 FLAC seek 点差 200 样本的问题）；不支持的容器回退 `ffmpeg -i ... -ss ...` 输出侧精确截断。
+
+### 曲库外文件直接打开、双击关联与单实例拉起
+
+- 新增 `POST /api/open_files`（`paths` 数组或单个 `path`）：支持音频文件、`.cue`（自动展开分轨）、本地 `.m3u/.m3u8`（播放匹配曲目而不静默新建永久歌单）与文件夹（枚举直接子项音频/CUE）。已在曲库的路径复用曲库 `track`；不在曲库的音频登记为**会话级临时曲目**（`db.register_adhoc_track` 负 ID，内存字典，不进 `tracks` 表、不受扫描影响、不污染永久曲库，同路径幂等复用同一 ID）；队列 `meta` JSON 与 `tracks_by_ids` 支持负 ID，重启后自动消失。`/api/track/`、`/api/stream/`、`/api/cover` 均支持负 ID。
+- **单实例文件参数转发（`Services/InstanceBridge.cs`）**：此前第二次双击只触发 `Activate` 事件激活窗口，**命令行里的文件路径被直接丢弃**。现在第二次实例先通过 `NamedPipeClientStream`（`CurrentUserOnly` ACL，禁止其他 Windows 用户注入）把文件路径 JSON 发给首实例并关闭管道，再触发激活事件；首实例后台管道服务收到后切到 UI 线程调 `QueueExternalOpen`（首启带参数时在 boot 完成后自动播放）。`MainWindow` 收到后经 `/api/open_files` 解析再 `PlayerService.PlayFromAsync` 直接播放（临时曲目 `PlayerService` 原有 `track_id` 控制路径原生兼容负 ID）。
+
+### 商业安装包、许可审计与文档
+
+- 新增 `packaging/installer.iss`（Inno Setup 6）：按用户安装免管理员（`{localappdata}\Programs\LuHuiMusic`），开始菜单/可选桌面快捷方式，官方 `Capabilities` + `RegisteredApplications` + `OpenWithProgids` 注册（支持音频扩展与 `.cue/.m3u/.m3u8`，**不碰 `UserChoice` 哈希**），打包附 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`，卸载只清程序目录、保留用户曲库配置。
+- 新增 `packaging/build_installer.ps1`：自动取版本、构建并 `verify_portable` 校验便携包、定位 `ISCC.exe` 编译安装器、可选 PFX 证书签名（对齐 `sign_package.ps1` 的 `CertificatePath`/`Files` 参数）并输出 SHA256。
+- 新增 `tools/audit_commercial_licenses.py`：实测扫描打包 `.dist-info` 许可、ffmpeg `-version` 编译配置与 `Cargo.lock` 依赖，输出 JSON/Markdown 报告并区分「GPLv3 下收费销售可行」与「闭源阻塞项」，`--strict-closed-source` 可作闭源 CI 门禁。
+- 新增 `docs/commercial-release.md`：写清 GPL-3.0 收费销售义务（提供对应源码、无 DRM/额外限制）、FFmpeg gyan 构建实测为 GPLv3、Symphonia MPL-2.0 闭源规则；闭源卖授权码的三项明确替换点（`mutagen` GPL-2.0+、FFmpeg GPLv3 换 LGPL 构建或不预装改用户自装、自有代码改授权）以及商业签名/SmartScreen 说明。
+- 新增测试：`test_cue_and_open.py`（5 组，用 5 段不同频率正弦拼接的 FLAC 校验每一轨真实频率与字节级 Range 一致）、`test_spectrum_and_space.py`（3 条）、`test_installer_and_commercial.py`（8 条）。
+
 ## [1.6.0] - 2027-01-01
 
 ### 引擎内样本级无缝接龙（真 gapless）

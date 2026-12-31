@@ -65,7 +65,7 @@ def _run_pair(er, ep, blocks):
 @unittest.skipUnless(DLL_OK, "salt_audio.dll not built")
 class TestRustDspParity(unittest.TestCase):
     def test_dll_reports_version(self):
-        self.assertTrue(audio_rs.version().startswith("1.6"), audio_rs.version())
+        self.assertTrue(audio_rs.version().startswith("1.7"), audio_rs.version())
 
     def _scenario(self, setup, rate=96000, ch=2, seed=11, blocks=24, block=480,
                   amp=0.18, tol=2e-5):

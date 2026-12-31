@@ -1444,6 +1444,18 @@ class NativeEngine:
                         self._last_tail = None
                     eof_at = 0.0
                     continue
+                # 独占投递前先看设备缓冲剩余空间：满缓冲时不要先从环里拉走一周期再写失败
+                # （那等于白白吞掉一拍音频并触发假独占回落）。正常事件节奏下空间充足、无分支开销。
+                free_space = period
+                try:
+                    fv = st.free_frames()
+                    if isinstance(fv, (int, float)) and math.isfinite(float(fv)):
+                        free_space = int(fv)
+                except Exception:
+                    free_space = period
+                if free_space < period:
+                    self._ex_space_skips = int(getattr(self, "_ex_space_skips", 0)) + 1
+                    continue
                 with self._lock:
                     out, filled, kind = self._pull_locked(period)
                     # 记住「最近一拍真正送进设备的最后一帧/整段波形」，放流前从它淡出收到 0。
@@ -1690,6 +1702,8 @@ class NativeEngine:
         self._path = m.get("path") or self._path
         self._track_id = m.get("track_id")
         self._duration = float(m.get("duration") or 0.0)
+        self._seg_start_offset = float(m.get("start_offset") or 0.0)
+        self._seg_end_offset = float(m.get("end_offset") or 0.0)
         self._base_pos = 0.0
         self._consumed = 0
         self._latency_done = True
@@ -1711,7 +1725,8 @@ class NativeEngine:
                    downmix_basis: str = "none", replaygain_db: float = 0.0,
                    crossfade_sec: float = 0.0,
                    exclusive_params: Optional[Dict[str, Any]] = None,
-                   allow_no_stream: bool = False) -> Dict[str, Any]:
+                   allow_no_stream: bool = False,
+                   start_offset: float = 0.0, end_offset: float = 0.0) -> Dict[str, Any]:
         """预挂「下一首在本条流上无缝接龙」；不满足样本连续条件时如实回 fallback。
 
         返回 ok=False 时调用方走原来的「播完→ended→play 下一首」路径，永远有兜底。
@@ -1771,6 +1786,10 @@ class NativeEngine:
                 "source_tp": float(source_tp or 0.0),
                 "downmix_trim": float(downmix_trim if downmix_trim is not None else 1.0),
                 "downmix_basis": str(downmix_basis and "none" or "none"),
+                "start_offset": max(0.0, float(start_offset or 0.0)),
+                "end_offset": max(0.0, float(end_offset or 0.0)),
+                "seg_frames": (int(round(max(0.0, float(end_offset) - float(start_offset)) * self._rate))
+                               if end_offset and float(end_offset) > float(start_offset or 0.0) else None),
             }
             return {"ok": True, "track_seq": int(self._track_seq),
                     "path": self._path, "queued_path": str(path)}
@@ -1856,25 +1875,23 @@ class NativeEngine:
 
     # ------------------------------------------------------------ 读线程
     def _reader_loop(self, path: str, ss: float, rate: int, ch: int, speed: float,
-                     gen: int) -> None:
+                     gen: int, max_frames: Optional[int] = None) -> None:
         """单写者读线程驱动器：本曲 EOF 时若预挂了下一首，直接把下一首接进同一个环形。
 
         不换 _gen、不停设备、不重挂 priming；两首边界由随 B 首块原子落位的 marker 钉死。
-        没有接龙时第一次 EOF 就调 _mark_eof(gen)，行为与旧版一致。
+        max_frames：分轨（CUE 等）段的精确采样帧上限；None 表示读到文件尾。
         """
         cur_path, cur_ss = path, ss
+        cur_limit = max_frames
         marker = None
         is_first = True
         while True:
             status, _placed = self._read_one_track(
                 cur_path, cur_ss, rate, ch, speed, gen,
-                is_first=is_first, marker_meta=marker)
+                is_first=is_first, marker_meta=marker, max_frames=cur_limit)
             if status == "stopped" or self._stop_evt.is_set() or gen != self._gen:
                 return
             if status == "error":
-                # 首曲错误已由 _fail_segment 结算（保持原语义）；接龙段打不开/中途损坏时，
-                # 已落标记的 B 尾部 PCM 和仍在环里的 A 尾巴都必须照常播完再收口，绝不能
-                # 既不 _mark_eof 也不 _fail_segment 地让线程默默消失（那会无限 empty）。
                 if is_first:
                     return
                 self._mark_eof(gen)
@@ -1888,12 +1905,15 @@ class NativeEngine:
             _trace("gapless-reader-chain", file=os.path.basename(str(nxt.get("path") or "")),
                    gen=gen, avail=self._frames_avail)
             is_first = False
-            cur_path, cur_ss = str(nxt["path"]), 0.0
+            cur_path = str(nxt["path"])
+            cur_ss = float(nxt.get("start_offset") or 0.0)
+            cur_limit = nxt.get("seg_frames")
             marker = nxt
 
     def _read_one_track(self, path: str, ss: float, rate: int, ch: int, speed: float,
                         gen: int, *, is_first: bool = True,
-                        marker_meta: Optional[Dict[str, Any]] = None):
+                        marker_meta: Optional[Dict[str, Any]] = None,
+                        max_frames: Optional[int] = None):
         """解码一首到 EOF，返回 (status, marker_placed)，status ∈ {'eof','stopped','error'}。
 
         本曲自身解码错误在 is_first=True 时走原 _fail_segment；接龙段的错误不掐断还在
@@ -1920,10 +1940,15 @@ class NativeEngine:
                     _trace("reader-start", file=os.path.basename(path), ss=ss, rate=rate,
                            ch=ch, speed=speed, gen=gen, decoder="native")
                     block = max(1, int(rate * 0.05))
+                    seg_fed = 0
                     while not self._stop_evt.is_set():
-                        x = dec.read(block)
+                        want_n = block if max_frames is None else min(block, int(max_frames) - seg_fed)
+                        if want_n <= 0:
+                            break
+                        x = dec.read(want_n)
                         if x is None or len(x) == 0:
                             break
+                        seg_fed += int(x.shape[0])
                         total += int(x.size) * 4
                         blocks += 1
                         # 独占直通不走 TruePeakLimiter：坏样本在进环之前就必须收口
@@ -1979,6 +2004,8 @@ class NativeEngine:
             filt = stream_filters(speed, rate)
             if filt:
                 cmd += ["-filter:a", filt]
+            if max_frames is not None:
+                cmd += ["-t", f"{max(0.001, float(max_frames) / max(1, int(rate))):.6f}"]
             cmd += ["pipe:1"]
             _trace("reader-start", file=os.path.basename(path), ss=ss, rate=rate, ch=ch,
                    speed=speed, gen=gen)
@@ -2016,6 +2043,7 @@ class NativeEngine:
         frame_bytes = ch * 4
         block = max(1, int(rate * 0.05))            # 50ms 一块
         read_bytes = block * frame_bytes
+        seg_fed = 0
         try:
             while not self._stop_evt.is_set():
                 data = proc.stdout.read(read_bytes)
@@ -2027,6 +2055,13 @@ class NativeEngine:
                 if x.size % ch:
                     x = x[:x.size - (x.size % ch)]
                 x = x.reshape(-1, ch)
+                if max_frames is not None:
+                    rem_f = int(max_frames) - seg_fed
+                    if rem_f <= 0:
+                        break
+                    if x.shape[0] > rem_f:
+                        x = x[:rem_f]
+                    seg_fed += int(x.shape[0])
                 # 独占直通不走 TruePeakLimiter；一个 NaN/Inf 会被原样 memmove 进声卡
                 # 缓冲，轻则爆音重则让驱动静音。共享档也在限幅器之前先在这里收口，
                 # 两档用同一条净化判据：坏样本→静音、Inf→满幅。
@@ -2351,7 +2386,8 @@ class NativeEngine:
              source_ch: int = 0, source_peak: Optional[float] = None,
              strict_bit_perfect: bool = False, crossfade_sec: float = 0.0,
              use_prefetch: bool = True, replaygain_db: Optional[float] = None,
-             track_id: Optional[int] = None) -> Dict[str, Any]:
+             track_id: Optional[int] = None,
+             start_offset: float = 0.0, end_offset: float = 0.0) -> Dict[str, Any]:
         note = ""
         pos = float(pos or 0.0)
         if not math.isfinite(pos) or pos < 0.0:
@@ -2390,7 +2426,9 @@ class NativeEngine:
                    tag=(ex_info or {}).get("tag") or "-",
                    note=(note or "-")[:160])
         prefill = None
-        reader_ss = float(pos)
+        seg_start = max(0.0, float(start_offset or 0.0))
+        seg_end = max(0.0, float(end_offset or 0.0))
+        reader_ss = float(pos) + seg_start
         crossfilled = 0
         old_cross = None
         if use_prefetch and abs(float(pos)) < 0.01 and abs(float(speed or 1.0) - 1.0) < 1e-6:
@@ -2413,7 +2451,7 @@ class NativeEngine:
                             # 旧尾段仍按旧曲的增益/EQ/限幅器处理，不能继承新曲参数。
                             old_cross = self._process_block(old[:got])
                             crossfilled = got
-                reader_ss = float(pos) + len(prefill) / max(1, int(ex_rate))
+                reader_ss = seg_start + float(pos) + len(prefill) / max(1, int(ex_rate))
         # 协商在前、停流在后，是这一段的要点：协商不碰设备（见 _negotiate_exclusive），
         # 所以「这一首能不能接着用手里那条流」必须在放掉它之前回答。判据逐项比施工图
         # （_can_reuse_exclusive），不是「差不多同档」；同一档时复用是等价且更干净的路径，
@@ -2446,6 +2484,8 @@ class NativeEngine:
             self._shared_rate = int(decode_rate)
             self._crossfade_sec = max(0.0, min(20.0, float(crossfade_sec or 0.0)))
             self._duration = duration
+            self._seg_start_offset = seg_start
+            self._seg_end_offset = seg_end
             self._base_pos = float(pos)
             self._consumed = 0
             self._chunks.clear(); self._frames_avail = 0
@@ -2555,8 +2595,11 @@ class NativeEngine:
                 # 旧线程卡在背压时最多 0.2s 醒一次并看到代际变了；terminate 后读管道
                 # 也会立刻返回。等它退干净再起新线程，避免两根 ffmpeg 同时解同一首。
                 old_reader.join(timeout=0.4)
-        self._reader = threading.Thread(target=self._reader_loop,
-                                        args=(path, reader_ss, ex_rate, ch, self._speed, gen),
+        seg_max = (int(round(max(0.0, seg_end - seg_start - pos) * ex_rate))
+                   if seg_end > seg_start + pos else None)
+        _targs = (path, reader_ss, ex_rate, ch, self._speed, gen)
+        _tkw = ({"max_frames": seg_max} if seg_max is not None else {})
+        self._reader = threading.Thread(target=self._reader_loop, args=_targs, kwargs=_tkw,
                                         daemon=True, name="salt-native-decode")
         self._reader.start()
         # 开设备流：共享档在本线程、排在 _dev_lock 里；**独占档不在这里开**——把施工图交给
@@ -2754,8 +2797,12 @@ class NativeEngine:
                            else self._anti_click_frames(rate, self._strict_bit_perfect))
             self._fade_in_frames = fade_frames
             self._fade_in_total = fade_frames
-        self._reader = threading.Thread(target=self._reader_loop,
-                                        args=(path, pos, rate, ch, self._speed, gen),
+            seek_ss = pos + float(getattr(self, "_seg_start_offset", 0.0) or 0.0)
+            e0 = float(getattr(self, "_seg_end_offset", 0.0) or 0.0)
+            seek_lim = (int(round(max(0.0, e0 - seek_ss) * rate)) if e0 > seek_ss else None)
+        _sargs = (path, seek_ss, rate, ch, self._speed, gen)
+        _skw = ({"max_frames": seek_lim} if seek_lim is not None else {})
+        self._reader = threading.Thread(target=self._reader_loop, args=_sargs, kwargs=_skw,
                                         daemon=True, name="salt-native-decode")
         self._reader.start()
         _trace("seek-restarted", pos=float(pos), gen=gen, rate=rate,
@@ -3051,25 +3098,62 @@ class NativeEngine:
             }
 
     def spectrum(self, bands: int = 24) -> List[float]:
+        """dB 标定的对数频段能量（0..1），带快起慢落平滑；向后兼容返回纯列表。"""
+        return self.spectrum_full(bands)["bands"]
+
+    def spectrum_full(self, bands: int = 24) -> Dict[str, List[float]]:
+        """返回 {"bands": [...], "peaks": [...]}（0..1 归一化到 -78..-12 dBFS 区间）。
+
+        改进点（对比旧的 mean/400 线性幅值）：
+          · 先把环形窗按写位置展开成连续时序再做 Hann FFT（旧写法跨环接缝直接加窗，
+            相位断裂让频谱底噪偏高、峰不准）；
+          · 用窗函数相干增益归一化到真实正弦幅值（A 幅度正弦→幅值 A），换算 dBFS 后按
+            [-78, -12] dB 区间映射到 0..1 —— 小声段落和大动态段落都有合理的柱高；
+          · 快起慢落平滑 + 峰值帽缓慢回落（peaks），观感与商用播放器频谱一致。
+        """
+        try:
+            nb = int(bands)
+        except (TypeError, ValueError):
+            nb = 24
+        nb = max(1, min(128, nb))
         with self._lock:
-            buf = self._spec.copy(); pos = self._spec_pos
-            # 「有没有在出声」不能只问 PortAudio 那条流：独占档下 self._stream 永远是 None
-            # （独占由泵线程推），照旧写法频谱在独占档会**一直是一条直线**——那不是没音乐，
-            # 是量具看不见。两条路各问一次，任一开着就出数。
+            raw = self._spec.copy()
+            pos = int(self._spec_pos) % self._spec.size
             live = self._stream is not None or self._ex is not None
-            paused = self._paused
-        if not live or paused:
-            return [0.0] * bands
-        w = np.hanning(buf.size)
-        spec = np.abs(np.fft.rfft(buf * w))
-        freqs = np.fft.rfftfreq(buf.size, 1.0 / self._rate)
-        edges = np.geomspace(40.0, min(16000.0, self._rate / 2), bands + 1)
-        out = []
-        for i in range(bands):
-            m = (freqs >= edges[i]) & (freqs < edges[i + 1])
-            v = float(spec[m].mean()) if m.any() else 0.0
-            out.append(min(1.0, v / 400.0))
-        return out
+            active = not self._paused and not self._ended and live
+        win = np.concatenate([raw[pos:], raw[:pos]]) if pos else raw
+        if not active:
+            self._spec_lv = np.zeros(nb, dtype=np.float32)
+            self._spec_pk = np.zeros(nb, dtype=np.float32)
+            return {"bands": [0.0] * nb, "peaks": [0.0] * nb}
+        prev_lv, prev_pk = getattr(self, "_spec_lv", None), getattr(self, "_spec_pk", None)
+        lv = np.zeros(nb, dtype=np.float64)
+        pk = np.zeros(nb, dtype=np.float64)
+        if prev_lv is not None and len(prev_lv) == nb:
+            lv = np.asarray(prev_lv, dtype=np.float64).copy()
+            pk = np.asarray(prev_pk, dtype=np.float64).copy()
+        target = np.zeros(nb, dtype=np.float64)
+        if active and float(np.max(np.abs(win))) > 1e-6:
+            hann = np.hanning(win.size)
+            spec = np.abs(np.fft.rfft(win * hann)) * (2.0 / max(1e-9, float(np.sum(hann))))
+            freqs = np.fft.rfftfreq(win.size, 1.0 / max(1, int(self._rate)))
+            hi_edge = min(18000.0, max(2000.0, self._rate * 0.45))
+            edges = np.geomspace(35.0, hi_edge, nb + 1)
+            for i in range(nb):
+                m = (freqs >= edges[i]) & (freqs <= edges[i + 1])
+                if not m.any():
+                    m[int(np.argmin(np.abs(freqs - 0.5 * (edges[i] + edges[i + 1]))))] = True
+                amp = float(np.sqrt(np.mean(spec[m] * spec[m])))
+                db = 20.0 * math.log10(max(amp, 1e-9))
+                target[i] = min(1.0, max(0.0, (db + 78.0) / 66.0))
+        # 上升直接跟随（瞬时 attack），回落按指数平滑
+        lv = np.maximum(target, lv * 0.76)
+        lv = np.where(target >= lv, np.maximum(lv, target), lv)
+        pk = np.maximum(lv, pk * 0.965)
+        self._spec_lv = lv.astype(np.float32)
+        self._spec_pk = pk.astype(np.float32)
+        return {"bands": [round(float(x), 4) for x in lv],
+                "peaks": [round(float(min(1.0, max(x, l))), 4) for x, l in zip(pk, lv)]}
 
 
 def _normalize(x: np.ndarray, target_peak: float) -> np.ndarray:

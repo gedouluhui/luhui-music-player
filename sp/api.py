@@ -15,6 +15,8 @@ import os
 import re
 import secrets
 import socket
+import subprocess
+import struct
 import sys
 import threading
 import time
@@ -26,8 +28,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import backup, db, lyrics as lrc, playback, rules, update
+from . import cue as cue_mod
 from . import downmix
-from .config import (APP_NAME, LYRIC_EXTS, data_root, normalize_path, port_path,
+from .config import (APP_NAME, AUDIO_EXTS, LYRIC_EXTS, data_root, normalize_path, port_path,
                      settings_path, web_root)
 from .lazy_module import LazyModule
 from .protocol import protocol_manifest
@@ -1051,7 +1054,7 @@ class Handler(BaseHTTPRequestHandler):
                           "next_cursor": next_cursor, "truncated": truncated}
             return self._json(result)
         if path.startswith("/api/track/"):
-            tid = int(re.findall(r"\d+", path)[-1])
+            tid = int(re.findall(r"-?\d+", path)[-1])
             t = db.get_track(tid)
             return self._json({"ok": bool(t), "track": t}, 200 if t else 404)
         if path == "/api/lyrics":
@@ -1061,12 +1064,12 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/cover"):
             return self._cover(q)
         if path.startswith("/api/stream/"):
-            return self._stream(int(re.findall(r"\d+", path)[-1]))
+            return self._stream(int(re.findall(r"-?\d+", path)[-1]))
         if path == "/api/native/state":
             return self._json(audioplay.get().state())
         if path == "/api/native/spectrum":
-            return self._json({"ok": True, "bands": audioplay.get().spectrum(
-                int(q.get("bands") or 24))})
+            sf = audioplay.get().spectrum_full(int(q.get("bands") or 24))
+            return self._json({"ok": True, "bands": sf["bands"], "peaks": sf["peaks"]})
         if path == "/api/native/devices":
             return self._json({"ok": True, "available": audioplay.NativeEngine.available(),
                                "items": audioplay.get().devices()})
@@ -1321,6 +1324,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self._export_m3u(int(body.get("id") or 0)))
         if path == "/api/playlists/import":
             return self._json(self._import_m3u(body))
+        if path == "/api/open_files":
+            return self._json(self._open_files(body))
         m = re.match(r"^/api/playlists/(\d+)/add$", path)
         if m:
             ids = [int(x) for x in body.get("track_ids") or ([int(body["track_id"])] if body.get("track_id") else [])]
@@ -1802,7 +1807,7 @@ class Handler(BaseHTTPRequestHandler):
         data = db.get_meta("queue", {"items": [], "index": 0, "context": "", "track": None, "position": 0})
         # 队列只画行、只按 id 起播：path/歌词正文这些整列都不用传。
         # 实测 300 首从 551,744 B 降到约 178 B/行（约 53 KB）。
-        items = [t for t in self._by_ids([int(x) for x in data.get("items", []) if str(x).isdigit()],
+        items = [t for t in self._by_ids([int(x) for x in data.get("items", []) if str(x).lstrip("-").isdigit()],
                                          db.list_cols())]
         alive_ids = [int(t["id"]) for t in items]
         try:
@@ -1823,7 +1828,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _save_queue(self, body: Dict[str, Any]) -> Dict[str, Any]:
         # 队列是用户数据，不设静默截断；请求体已有 4 MiB 上限兜底。
-        ids = [int(x) for x in body.get("items", []) if str(x).isdigit()]
+        ids = [int(x) for x in body.get("items", []) if str(x).lstrip("-").isdigit()]
         db.set_meta("queue", {
             "items": ids,
             "index": int(body.get("index", 0) or 0),
@@ -1985,7 +1990,7 @@ class Handler(BaseHTTPRequestHandler):
         ch = int(t.get("channels") or 0)
         if bits <= 0:
             try:
-                bits = int(metadata.probe_bit_depth(str(t.get("path") or "")) or 0)
+                bits = int(metadata.probe_bit_depth(db.audio_file_path(t)) or 0)
             except Exception:
                 bits = 0
             if bits > 0:
@@ -1998,7 +2003,7 @@ class Handler(BaseHTTPRequestHandler):
         # 余量，整轨峰 1.7 的素材直接进 clip（1115：368872 个样点 >1）。只对「可能会撒谎
         # 且当前读数 ≤2」的容器探一次 ffmpeg 的文件头，量到就和库里对账写回；量不到保持
         # 不知道（0），绝不拿 2 兜底。缓存 key 带 size/mtime，换文件即作废旧结论。
-        path = str(t.get("path") or "")
+        path = str(t.get("source_path") or t.get("path") or "")
         ext = os.path.splitext(path)[1].lower()
         if ch <= 2 and ext in (".m4a", ".mp4", ".aac"):
             key = (path, int(t.get("size") or 0), int(t.get("mtime") or 0))
@@ -2137,19 +2142,20 @@ class Handler(BaseHTTPRequestHandler):
             cur = str((eng.state() or {}).get("path") or "")
             # 身份是完整路径，不是 basename：两个目录里各有一首 same.flac 时，
             # 按文件名比会把控制动作发给错误的那一首（seek/暂停被吞或作用错对象）。
-            if t is not None and (not cur or not _same_path(str(t["path"]), cur)):
+            if t is not None and (not cur or not _same_path(db.audio_file_path(t), cur)):
                 return {"ok": True, "ignored": "track_mismatch", **eng.state()}
         if action == "prepare_next":
             tid = int(body.get("track_id") or 0)
             track = db.get_track(tid)
-            if not track or track.get("missing") or not os.path.isfile(track["path"]):
+            tpath = db.audio_file_path(track)
+            if not track or track.get("missing") or not os.path.isfile(tpath):
                 return {"ok": False, "error": "下一首曲目不存在"}
             of = self._native_out_format()
             crossfade = max(0.0, min(20.0, float(s.get("crossfade_sec") or 0.0)))
             seconds = max(0.75, crossfade + 0.25) if crossfade > 0 else 0.75
             current = eng.state() or {}
             rate = int(current.get("rate") or of["rate"]) if current.get("mode") == "exclusive" else of["rate"]
-            return eng.prepare_next(track["path"], seconds=seconds, rate=rate,
+            return eng.prepare_next(tpath, seconds=seconds, rate=rate,
                                     ch=of["ch"], speed=playback.clamp_rate(s.get("rate")))
         if action == "queue_next":
             # 引擎内样本级无缝接龙：只把下一首登记到当前读线程的接龙口，绝不开流/不重启。
@@ -2171,7 +2177,8 @@ class Handler(BaseHTTPRequestHandler):
                 eng.queue_next("", track_id=0)
                 return {"ok": False, "fallback": "disabled"}
             t = db.get_track(tid)
-            if not t or t.get("missing") or not os.path.isfile(t["path"]):
+            real_p = db.audio_file_path(t)
+            if not t or t.get("missing") or not os.path.isfile(real_p):
                 eng.queue_next("", track_id=0)
                 return {"ok": False, "fallback": "track_missing"}
             of = self._native_out_format()
@@ -2192,7 +2199,7 @@ class Handler(BaseHTTPRequestHandler):
             peak = None
             if int(sf.get("source_ch") or 0) > cur_ch:
                 try:
-                    peak = downmix.peak_for(t["path"])   # 只读缓存；没量过就用兜底预留，绝不卡在这里量整轨
+                    peak = downmix.peak_for(real_p)   # 只读缓存；没量过就用兜底预留，绝不卡在这里量整轨
                 except Exception:
                     peak = None
             tp = float(peak) if peak else 0.0
@@ -2200,7 +2207,7 @@ class Handler(BaseHTTPRequestHandler):
             basis = ("none" if trim == 1.0 else ("measured" if tp > 0 else "fallback"))
             rg_db = self._replaygain_db(s, t)
             return eng.queue_next(
-                t["path"], track_id=tid, duration=float(t.get("duration") or 0.0),
+                real_p, track_id=tid, duration=float(t.get("duration") or 0.0),
                 rate=cur_rate, ch=cur_ch,
                 source_bits=int(sf.get("source_bits") or 0),
                 source_rate=int(sf.get("source_rate") or 0),
@@ -2208,14 +2215,17 @@ class Handler(BaseHTTPRequestHandler):
                 source_tp=tp, downmix_trim=trim, downmix_basis=basis,
                 replaygain_db=rg_db,
                 crossfade_sec=float(s.get("crossfade_sec") or 0.0),
-                exclusive_params=ex_info)
+                exclusive_params=ex_info,
+                start_offset=float(t.get("start_offset") or 0.0),
+                end_offset=float(t.get("end_offset") or 0.0))
         if action == "play":
             tid = int(body.get("track_id") or 0)
             t = db.get_track(tid)
             if not t or t.get("missing"):
                 return {"ok": False, "error": "曲目不存在"}
-            if not os.path.isfile(t["path"]):
-                return {"ok": False, "error": "文件不在：" + t["path"]}
+            real_p = db.audio_file_path(t)
+            if not os.path.isfile(real_p):
+                return {"ok": False, "error": "文件不在：" + real_p}
             of = self._native_out_format()
             # DSP（音量/EQ/淡入等）先按共享率配好；ReplayGain 是逐曲的，随 play 一起传入：
             # 若在这里就改成新曲增益，下面旧曲交叉淡化尾巴（旧 DSP 处理）会被错套新增益。
@@ -2235,7 +2245,7 @@ class Handler(BaseHTTPRequestHandler):
                 peak = downmix.peak_for(t["path"])
                 if peak is None:
                     downmix.enqueue(t["path"])
-            r = eng.play(t["path"], pos=float(body.get("pos", 0) or 0.0),
+            r = eng.play(real_p, pos=float(body.get("pos", 0) or 0.0),
                          duration=float(t.get("duration") or 0.0),
                          rate=of["rate"], ch=of["ch"], device_index=of["device_index"],
                          shared_device_index=of["shared_device_index"],
@@ -2247,6 +2257,8 @@ class Handler(BaseHTTPRequestHandler):
                          crossfade_sec=float(s.get("crossfade_sec") or 0.0),
                          use_prefetch=bool(s.get("gapless", True) or s.get("crossfade_sec")),
                          replaygain_db=rg_db, track_id=tid,
+                         start_offset=float(t.get("start_offset") or 0.0),
+                         end_offset=float(t.get("end_offset") or 0.0),
                          **sf)
             if r.get("ok") is False:
                 # 「点了播放没声音」必须留下一条可查的原因。以前这条错误只回到前端，
@@ -2372,6 +2384,10 @@ class Handler(BaseHTTPRequestHandler):
         t: Dict[str, Any] = {}
         if tid:
             t = db.cover_info(tid) or {}
+            if not t and tid < 0:
+                row = db.get_track(tid)
+                if row:
+                    t = {k: row.get(k) for k in ("cover_path", "has_cover", "mtime", "title", "artist", "album")}
             if not t:
                 return self._json({"error": "track not found"}, 404)
         src = t.get("cover_path") or ""
@@ -2430,14 +2446,297 @@ class Handler(BaseHTTPRequestHandler):
                    mimetypes.guess_type(str(target))[0] or "application/octet-stream",
                    cache="private, max-age=3600")
 
+    def _stream_cue_segment(self, t: Dict[str, Any], path: str) -> None:
+        """CUE 分轨的浏览器 <audio> 流：把分轨时段转成 16-bit PCM WAV 字节流并支持 HTTP Range。
+
+        浏览器按字节位置 Range 拖动：PCM 字节偏移与采样帧严格线性（44 字节 RIFF 头 + 每帧 4 字节），
+        所以每个 Range 请求都能精确换算成 ffmpeg 的 `-ss` 偏移与帧数，边下边播、拖动精确。
+        """
+        if not os.path.isfile(path):
+            return self._json({"error": "文件已移动或删除"}, 404)
+        rate, ch, align = 44100, 2, 4
+        s0 = max(0.0, float(t.get("start_offset") or 0.0))
+        e0 = float(t.get("end_offset") or 0.0)
+        dur = (e0 - s0) if e0 > s0 else float(t.get("duration") or 0.0)
+        if dur <= 0.05:
+            return self._json({"error": "无效分轨时长"}, 400)
+        byte_rate = rate * align
+        total_data = int(round(dur * byte_rate)) & ~3
+        fsize = 44 + total_data
+        hdr = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + total_data, b"WAVE",
+                          b"fmt ", 16, 1, ch, rate, byte_rate, align, 16,
+                          b"data", total_data)
+        start, end = 0, fsize - 1
+        rng = self.headers.get("Range")
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
+            if not m:
+                return self._send(416, b"", extra={"Content-Range": f"bytes */{fsize}"})
+            a_s, b_s = m.group(1), m.group(2)
+            if a_s == "" and b_s:
+                start = max(0, fsize - int(b_s))
+            else:
+                start = int(a_s or 0)
+                if b_s:
+                    end = min(fsize - 1, int(b_s))
+            if start > end or start >= fsize:
+                return self._send(416, b"", extra={"Content-Range": f"bytes */{fsize}"})
+        length = end - start + 1
+        self.send_response(206 if rng else 200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        if rng:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{fsize}")
+        self.end_headers()
+
+        try:
+            if start < 44:
+                hs = hdr[start:min(end + 1, 44)]
+                self.wfile.write(hs)
+                if end < 44:
+                    return
+            p_lo = max(start, 44)
+            skip_frames = max(0, (p_lo - 44) // align)
+            n_frames = max(0, (end - p_lo + 1) // align)
+            want_bytes = n_frames * align
+            written = 0
+            if want_bytes > 0:
+                ss_sec = s0 + skip_frames / float(rate)
+                # 首选 Rust 进程内解码：SeekMode::Accurate 定位到精确采样帧（FFmpeg 输入快搜按
+                # FLAC seek 点会偏 ~200 帧），全流与任意 Range 都来自同一解码器 ⇒ 字节级一致。
+                pcm_bytes = None
+                dec = None
+                try:
+                    from . import audio_rs
+                    import numpy as _np
+                    # 50ms 预滚（不越过段首 s0）：先让重采样 FIR 滤波器用真实样本充满历史，再丢弃
+                    # 对应帧数到目标偏移。否则非 0 起点重开解码器的前 ~200 帧处于滤波器零历史暂态，
+                    # 与完整流同位置样本不逐位相等。预滚 2400 源样本远大于 256 抽头卷积窗 → 之后逐位一致。
+                    pre_s = min(0.05, max(0.0, ss_sec - s0))
+                    ss_dec = ss_sec - pre_s
+                    drop_n = int(round(pre_s * rate)) if pre_s > 0 else 0
+                    dec = audio_rs.open_decoder(path, ss_dec, rate, ch)
+                    if dec is not None:
+                        while drop_n > 0:
+                            b0 = dec.read(min(8192, drop_n))
+                            if b0 is None or len(b0) == 0:
+                                break
+                            drop_n -= int(b0.shape[0])
+                        out_frames = []
+                        got_f = 0
+                        while got_f < n_frames:
+                            blk = dec.read(min(8192, n_frames - got_f))
+                            if blk is None or len(blk) == 0:
+                                break
+                            out_frames.append(blk)
+                            got_f += int(blk.shape[0])
+                        if got_f > 0:
+                            arr = _np.concatenate(out_frames, axis=0) if len(out_frames) > 1 else out_frames[0]
+                            pcm_bytes = (_np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                except Exception:
+                    pcm_bytes = None
+                finally:
+                    if dec is not None:
+                        try:
+                            dec.close()
+                        except Exception:
+                            pass
+                if pcm_bytes is not None:
+                    if len(pcm_bytes) < want_bytes:
+                        pcm_bytes = pcm_bytes + bytes(want_bytes - len(pcm_bytes))
+                    for i in range(0, want_bytes, 65536):
+                        chunk = pcm_bytes[i:i + 65536]
+                        self.wfile.write(chunk)
+                        written += len(chunk)
+                else:
+                    from .winproc import hidden_popen_kwargs
+                    dur_sec = n_frames / float(rate)
+                    ff = audioplay.NativeEngine.ffmpeg_exe()
+                    # 输出侧 -ss（放在 -i 之后）保证按样本精确截断，不做 seek 点近似
+                    cmd = [ff, "-v", "error", "-nostdin", "-i", path,
+                           "-ss", f"{ss_sec:.6f}", "-t", f"{dur_sec + 0.01:.6f}",
+                           "-vn", "-ac", str(ch), "-ar", str(rate),
+                           "-f", "s16le", "pipe:1"]
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, **hidden_popen_kwargs())
+                    try:
+                        while written < want_bytes:
+                            chunk = proc.stdout.read(min(65536, want_bytes - written))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            written += len(chunk)
+                    finally:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
+                        if proc.poll() is None:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+            if written < want_bytes:
+                self.wfile.write(bytes(want_bytes - written))
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception:
+            # headers 已经发出：绝不能再往响应体里写第二个 HTTP 状态行；记日志并断开连接。
+            import traceback
+            traceback.print_exc()
+            self.close_connection = True
+
+    def _open_files(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """双击/命令行「直接打开本地音频文件或 .cue 分轨」：不强制加进曲库也能播。
+
+        已在曲库里的路径直接复用曲库 track（保留歌单/收藏/ReplayGain）；不在曲库里的登记为
+        会话级临时曲目（负 ID，见 db.register_adhoc_track），.cue 文件自动展开成有序分轨列表。
+        """
+        raw_paths = body.get("paths")
+        if raw_paths is None and isinstance(body.get("path"), str):
+            raw_paths = [body.get("path")]
+        if not isinstance(raw_paths, list):
+            return {"ok": False, "error": "paths 必须是字符串数组"}
+        paths = [str(x).strip().strip('"') for x in raw_paths[:200]
+                 if isinstance(x, str) and str(x).strip()]
+        if not paths:
+            return {"ok": False, "error": "没有可打开的文件路径"}
+        out: List[Dict[str, Any]] = []
+        skipped: List[str] = []
+        expanded_in: List[str] = []
+        for pth in paths:
+            ap0 = os.path.abspath(os.path.normpath(pth))
+            if os.path.isdir(ap0):
+                try:
+                    names = sorted(os.listdir(ap0))
+                except OSError:
+                    names = []
+                for fn in names:
+                    fp = os.path.join(ap0, fn)
+                    if os.path.isfile(fp) and (os.path.splitext(fn)[1].lower() in AUDIO_EXTS
+                                               or fn.lower().endswith(".cue")):
+                        expanded_in.append(fp)
+                continue
+            expanded_in.append(pth)
+        for pth in expanded_in[:2000]:
+            ap = os.path.abspath(os.path.normpath(pth))
+            if not os.path.isfile(ap):
+                skipped.append(pth)
+                continue
+            ext = os.path.splitext(ap)[1].lower()
+            if ext in (".m3u", ".m3u8"):
+                # 双击本地歌单文件直接播放（不静默新建永久歌单）：复用解析与曲库匹配逻辑
+                try:
+                    if os.path.getsize(ap) > 8 * 1024 * 1024:
+                        skipped.append(pth)
+                        continue
+                    with open(ap, "rb") as _fh:
+                        raw_m = _fh.read()
+                    ents = parse_m3u_text(decode_m3u_bytes(raw_m), base_dir=os.path.dirname(ap))
+                    all_tr = [dict(r) for r in db.query(
+                        "SELECT id, path, title, artist, duration FROM tracks WHERE COALESCE(missing,0)=0")]
+                    mm = match_m3u_entries(ents, all_tr)
+                    for tid_m in mm["ids"]:
+                        t_m = db.get_track(int(tid_m))
+                        if t_m:
+                            out.append(t_m)
+                    if not mm["ids"]:
+                        skipped.append(pth)
+                except Exception:
+                    skipped.append(pth)
+                continue
+            if ext == ".cue":
+                # 曲库内已扫到的 CUE 直接用库内分轨；未入库的展开为会话临时分轨
+                cn = normalize_path(ap)
+                lib_rows = [dict(r) for r in db.query(
+                    "SELECT id FROM tracks WHERE lower(cue_path) = lower(?) AND COALESCE(missing,0)=0 "
+                    "ORDER BY COALESCE(track_no,0), id", (cn,))]
+                if lib_rows:
+                    for r in lib_rows:
+                        t = db.get_track(int(r["id"]))
+                        if t:
+                            out.append(t)
+                    continue
+                try:
+                    exp = cue_mod.parse_cue(ap)
+                except Exception as e:
+                    skipped.append(f"{ap} ({e})")
+                    continue
+                bm_cache: Dict[str, Dict[str, Any]] = {}
+                for t in exp["tracks"]:
+                    src = t["source_path"]
+                    if src not in bm_cache:
+                        try:
+                            bm_cache[src] = metadata.read_track_metadata(src)
+                        except Exception:
+                            bm_cache[src] = {}
+                    bm = bm_cache[src]
+                    vp = cue_mod.virtual_track_path(src, int(t["number"]))
+                    meta = dict(bm, **{
+                        "title": t["title"], "artist": t["artist"],
+                        "album": t.get("album") or exp.get("album") or "",
+                        "album_artist": t.get("album_artist") or t["artist"],
+                        "duration": float(t["duration"]), "track_no": int(t["number"]),
+                        "disc_no": int(t.get("disc_no") or 1),
+                        "source_path": src, "cue_path": cn, "is_cue": 1,
+                        "start_offset": float(t["start_offset"]),
+                        "end_offset": float(t.get("end_offset") or 0.0),
+                        "embedded_lyrics": "",
+                    })
+                    tid = db.register_adhoc_track(vp, meta)
+                    got = db.get_track(tid)
+                    if got:
+                        out.append(got)
+                continue
+            if ext not in AUDIO_EXTS:
+                skipped.append(pth)
+                continue
+            norm = normalize_path(ap)
+            row = db.query_one("SELECT id FROM tracks WHERE lower(path) = lower(?) AND COALESCE(missing,0)=0 LIMIT 1",
+                               (norm,))
+            if row:
+                t = db.get_track(int(row["id"]))
+            else:
+                try:
+                    meta = metadata.read_track_metadata(ap)
+                except Exception:
+                    skipped.append(pth)
+                    continue
+                # 原生流事实探测把时长/采样率/位深一并补齐（容器 header 即得，不开 ffmpeg）
+                info = None
+                try:
+                    from . import audio_rs
+                    info = audio_rs.probe_file(ap)
+                except Exception:
+                    info = None
+                if info:
+                    meta["duration"] = float(info.get("duration") or meta.get("duration") or 0.0)
+                    meta["sample_rate"] = int(info.get("sample_rate") or meta.get("sample_rate") or 0)
+                    meta["channels"] = int(info.get("channels") or meta.get("channels") or 0)
+                    if info.get("bits"):
+                        meta["bit_depth"] = int(info["bits"])
+                meta.pop("path", None)
+                meta.pop("id", None)
+                tid = db.register_adhoc_track(ap, meta)
+                t = db.get_track(tid)
+            if t:
+                out.append(t)
+        return {"ok": bool(out), "tracks": out, "count": len(out), "skipped": skipped,
+                **({} if out else {"error": "这些文件都不存在或不是可播放的音频"})}
+
     def _stream(self, tid: int) -> None:
         # 音频流是延迟最敏感的一条路：起播/拖动进度条都在这里。以前用 get_track()，
         # 它为了一条路径顺手再查收藏和播放次数（3 条 SQL），而且和封面、列表请求
         # 排同一把锁。现在只问「这个 id 的文件在哪」，一条。
-        r = db.query_one("SELECT path, fmt FROM tracks WHERE id = ?", (tid,))
-        if not r:
+        trow = db.get_track(tid)
+        if not trow:
             return self._json({"error": "track not found"}, 404)
-        path = r["path"] or ""
+        path = db.audio_file_path(trow)
+        if trow.get("is_cue"):
+            return self._stream_cue_segment(trow, path)
         if not os.path.isfile(path):
             return self._json({"error": "文件已移动或删除", "path": path}, 404)
         try:

@@ -200,6 +200,7 @@ public sealed partial class MainWindow : Window
             ApplyFilter();
         };
         _toastTimer.Tick += (_, _) => HideToast();
+        _spectrumTimer.Tick += async (_, _) => await SpectrumTickAsync();
         _scanPoll.Tick += (_, _) => _ = PollScanAsync();
         _sleepTimer.Tick += SleepTimer_Tick;
         SleepMenu.MenuFlyoutPresenterStyle = GlassMenuPresenterStyle();
@@ -576,6 +577,65 @@ public sealed partial class MainWindow : Window
     // 第二次启动 exe 时由 App 的单实例监听线程转发：把已隐藏/最小化的主窗拉回前台。
     internal void ShowFromExternalLaunch() => RestoreFromTray();
 
+    private readonly object _externalOpenLock = new();
+    private readonly List<string> _pendingExternalPaths = new();
+    private bool _externalOpenBusy;
+
+    public void QueueExternalOpen(IEnumerable<string> paths)
+    {
+        lock (_externalOpenLock)
+        {
+            foreach (var p in paths)
+            {
+                if (!string.IsNullOrWhiteSpace(p) && !_pendingExternalPaths.Contains(p))
+                    _pendingExternalPaths.Add(p);
+            }
+        }
+        if (_ready) _ = FlushExternalOpenAsync();
+    }
+
+    private async Task FlushExternalOpenAsync()
+    {
+        List<string> batch;
+        lock (_externalOpenLock)
+        {
+            if (_externalOpenBusy || !_ready || _player is null || _api is null || _pendingExternalPaths.Count == 0)
+                return;
+            _externalOpenBusy = true;
+            batch = _pendingExternalPaths.ToList();
+            _pendingExternalPaths.Clear();
+        }
+        try
+        {
+            ShowFromExternalLaunch();
+            var r = await _api.PostAsync<OpenFilesResponse>("open_files", new { paths = batch });
+            if (r is { Ok: true } && r.Tracks.Count > 0)
+            {
+                foreach (var t in r.Tracks) PrepareTrack(t);
+                await _player.PlayFromAsync(r.Tracks, 0, "外部打开");
+                ShowToast(r.Tracks.Count == 1
+                    ? $"正在播放「{r.Tracks[0].TitleText}」"
+                    : $"正在播放外部打开的 {r.Tracks.Count} 个文件");
+            }
+            else
+            {
+                ShowToast(r?.Error ?? "文件无法播放（不存在或格式不支持）");
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowToast("打开文件失败：" + ex.Message);
+        }
+        finally
+        {
+            lock (_externalOpenLock) _externalOpenBusy = false;
+        }
+        lock (_externalOpenLock)
+        {
+            if (_pendingExternalPaths.Count > 0) _ = FlushExternalOpenAsync();
+        }
+    }
+
     private void HideToTray()
     {
         _ = SaveWindowPlacementAsync();
@@ -675,6 +735,7 @@ public sealed partial class MainWindow : Window
             HideBoot();
             await GoToAsync("home");
             Trace("ready");
+            if (_pendingExternalPaths.Count > 0) _ = FlushExternalOpenAsync();
 
             if (Environment.GetEnvironmentVariable("SALTPLAYER_NATIVE_SCENARIO") == "autoskip")
             {
@@ -5112,9 +5173,130 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { ShowToast("添加失败：" + ex.Message); }
     }
 
+    private readonly DispatcherTimer _spectrumTimer = new() { Interval = TimeSpan.FromMilliseconds(65) };
+    private readonly List<Microsoft.UI.Xaml.Shapes.Rectangle> _specBars = new();
+    private readonly List<Microsoft.UI.Xaml.Shapes.Rectangle> _specCaps = new();
+    private double[] _specLevels = Array.Empty<double>();
+    private bool _specBusy;
+    private bool _specBuilt;
+
+    private void EnsureSpectrumShapes()
+    {
+        if (_specBuilt || SpectrumCanvas is null) return;
+        _specBuilt = true;
+        const int n = 24;
+        _specLevels = new double[n];
+        _specBars.Clear();
+        _specCaps.Clear();
+        SpectrumCanvas.Children.Clear();
+        for (var i = 0; i < n; i++)
+        {
+            var bar = new Microsoft.UI.Xaml.Shapes.Rectangle
+            {
+                Width = 3.4,
+                Height = 1,
+                RadiusX = 1.2,
+                RadiusY = 1.2,
+                Fill = _accentBrush,
+                Opacity = 0.88,
+            };
+            Canvas.SetLeft(bar, i * 4.65);
+            Canvas.SetTop(bar, 26);
+            var cap = new Microsoft.UI.Xaml.Shapes.Rectangle
+            {
+                Width = 3.4,
+                Height = 1.6,
+                RadiusX = 0.8,
+                RadiusY = 0.8,
+                Fill = _accentBrush,
+                Opacity = 0.45,
+            };
+            Canvas.SetLeft(cap, i * 4.65);
+            Canvas.SetTop(cap, 25);
+            SpectrumCanvas.Children.Add(bar);
+            SpectrumCanvas.Children.Add(cap);
+            _specBars.Add(bar);
+            _specCaps.Add(cap);
+        }
+    }
+
+    private void RenderSpectrum(double[] levels, double[]? peaks = null)
+    {
+        EnsureSpectrumShapes();
+        for (var i = 0; i < _specBars.Count; i++)
+        {
+            var lv = i < levels.Length ? Math.Clamp(levels[i], 0, 1) : 0;
+            _specLevels[i] = lv;
+            var h = Math.Max(1.2, lv * 26.0);
+            _specBars[i].Height = h;
+            Canvas.SetTop(_specBars[i], 27.5 - h);
+            var pk = peaks is not null && i < peaks.Length ? Math.Clamp(peaks[i], lv, 1) : lv;
+            Canvas.SetTop(_specCaps[i], Math.Max(0.5, 27.5 - pk * 26.0));
+        }
+    }
+
+    private void DecaySpectrumBars()
+    {
+        if (_specLevels.Length == 0) return;
+        var next = new double[_specLevels.Length];
+        var any = false;
+        for (var i = 0; i < next.Length; i++)
+        {
+            next[i] = _specLevels[i] * 0.6;
+            if (next[i] > 0.02) any = true;
+            else next[i] = 0;
+        }
+        RenderSpectrum(next, next);
+        if (!any && _player is not { IsPlaying: true }) _spectrumTimer.Stop();
+    }
+
+    private void _specTimerStopIfIdle()
+    {
+        if (_player is { IsPlaying: false }) _spectrumTimer.Stop();
+    }
+
+    private async Task SpectrumTickAsync()
+    {
+        if (_specBusy || _api is null) return;
+        if (_player is not { IsPlaying: true })
+        {
+            DecaySpectrumBars();
+            return;
+        }
+        _specBusy = true;
+        try
+        {
+            var r = await _api.GetAsync<SpectrumResponse>("native/spectrum?bands=24").ConfigureAwait(true);
+            if (r is { Ok: true, Bands.Count: > 0 } && _player is { IsPlaying: true })
+            {
+                RenderSpectrum(r.Bands.ToArray(), r.Peaks?.ToArray());
+            }
+            else
+            {
+                DecaySpectrumBars();
+            }
+        }
+        catch
+        {
+            DecaySpectrumBars();
+        }
+        finally
+        {
+            _specBusy = false;
+        }
+    }
+
     private void SyncPlayerUi()
     {
         if (_player is null) return;
+        if (_player.IsPlaying)
+        {
+            if (!_spectrumTimer.IsEnabled) _spectrumTimer.Start();
+        }
+        else if (_spectrumTimer.IsEnabled)
+        {
+            DecaySpectrumBars();
+        }
         var current = _player.Current;
         var id = current?.Id ?? 0;
         if (id != _nowTrackId)

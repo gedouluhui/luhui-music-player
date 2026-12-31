@@ -46,6 +46,12 @@
 - **认领窗口**：读线程读到文件尾后，只要环内剩余未播缓冲 > 0.25 s 就保持待命（句柄已关、睡眠轮询，暂停时不按余量退出）等待 `queue_next`；环尾余量降到 ≤ 0.25 s 才 `_mark_eof`——多跳预挂（B 播到一半再挂 C）不受墙钟窗口限制。
 - **ReplayGain 2.0 响度扫描**：`src/loudness.rs` 实现 K 加权与两级门控（−70 LUFS 绝对门、−10 LU 相对门，400 ms 块 75% 重叠）以及 4× 过采样真峰；`sp/loudness.py` 多线程并发扫描并按连续专辑段合并块功率算精确专辑响度，以 −18 LUFS 参考值折算增益写入 `replaygain_track_gain/peak` 与 `replaygain_album_gain/peak`，不修改原文件标签；已有标签走 `_replaygain_db`（含 preamp、正增益峰值上限 0.98 倍与 ±24 dB 限幅）。
 
+## 1.7.0 独占缓冲保护、频谱与 CUE 分轨
+
+- **独占满缓冲保护**：独占泵每次从环里 `_pull_locked` 之前先查 `st.free_frames()`（`GetBufferSize - GetCurrentPadding`）。`free < period` 时不取数、不投满缓冲、不记 `underruns`，仅计数 `_ex_space_skips`；因此驱动偶发节奏抖动不再触发 `GetBuffer` 失败后的共享回落。无 `free_frames` 方法的旧测试替身走 `free = period` 兼容路径。
+- **dB 频谱**：环形缓冲按 `_spec_pos` 展开后再加 Hann 窗做 `rfft`，按窗相干增益归一后换算 dBFS（`[-78,-12]` 映射到 `[0,1]`），快起慢落 + 峰值帽，`not active` 直接返回全零。接口返回 `bands` 与 `peaks`。
+- **CUE 分轨**：分轨在 DB 中 `is_cue=1`、`path = <真实路径>#cue=N`、`source_path` 为真实音频；播放时引擎以 `ss = start_offset + pos` 起解，段帧数上限 `seg_frames = round((end_offset - start_offset) * rate)`，段尾复用无缝接龙标记切下一轨。`seek` 同样按段起点与段尾帧上限重开。浏览器 `<audio>` 走 `_stream_cue_segment` 的 WAV 字节 Range 流（Rust 精确解码 + 50 ms 预滚滤波器收敛），任意 `Range` 字节与完整流对应字节逐字节一致。
+
 ## 待真机验收
 
 - 44.1/48/96/192 kHz × 16/24 bit × 共享/独占。

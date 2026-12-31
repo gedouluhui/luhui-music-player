@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.UI.Xaml;
+using SaltPlayer.Native.Services;
 
 namespace SaltPlayer.Native;
 
@@ -41,7 +42,8 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        if (!TryEnterSingleInstance())
+        var launchFiles = InstanceBridge.ExtractLaunchFiles(Environment.GetCommandLineArgs());
+        if (!TryEnterSingleInstance(launchFiles))
         {
             Environment.Exit(0);
             return;
@@ -49,32 +51,37 @@ public partial class App : Application
         var main = new MainWindow();
         _mainWindow = main;
         _window = main;
+        if (launchFiles.Count > 0)
+        {
+            main.QueueExternalOpen(launchFiles);
+        }
         main.Activate();
+        InstanceBridge.StartServer(files =>
+        {
+            main.DispatcherQueue.TryEnqueue(() =>
+            {
+                main.QueueExternalOpen(files);
+            });
+            return System.Threading.Tasks.Task.CompletedTask;
+        });
     }
 
-    // 双击第二次 = 已经有一份在跑：再起一份会开第二个后端抢同一个 SQLite/输出设备。
+    // 双击第二次 = 已经有一份在跑：先把文件路径通过命名管道交给已运行实例播放，再拉起它的窗口。
     // 用数据目录做键，审计（独立 SALTPLAYER_DATA 临时副本）与正式实例互不干扰。
-    private static bool TryEnterSingleInstance()
+    private static bool TryEnterSingleInstance(List<string> launchFiles)
     {
         try
         {
-            var data = Environment.GetEnvironmentVariable("SALTPLAYER_DATA");
-            if (string.IsNullOrWhiteSpace(data))
-            {
-                data = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "SaltPlayerPro");
-            }
-            var hash = Convert.ToHexString(
-                SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(data).ToLowerInvariant())));
-            var key = hash[..16];
-
-            var mutex = new Mutex(initiallyOwned: true, InstanceRoot + "Mutex." + key, out var created);
+            var mutex = new Mutex(initiallyOwned: true, InstanceBridge.MutexName, out var created);
             if (!created)
             {
+                if (launchFiles.Count > 0)
+                {
+                    InstanceBridge.ForwardToRunningInstance(launchFiles);
+                }
                 try
                 {
-                    if (EventWaitHandle.TryOpenExisting(InstanceRoot + "Activate." + key, out var existing))
+                    if (EventWaitHandle.TryOpenExisting(InstanceBridge.ActivateEventName, out var existing))
                     {
                         existing.Set();
                         existing.Dispose();
@@ -86,7 +93,7 @@ public partial class App : Application
                 return false;
             }
             _instanceMutex = mutex;
-            _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceRoot + "Activate." + key);
+            _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceBridge.ActivateEventName);
             var listener = new Thread(() =>
             {
                 while (true)
@@ -111,7 +118,6 @@ public partial class App : Application
         }
         catch
         {
-            // 内核对象创建失败不该阻止启动；最坏退回旧的“允许双开”行为。
             return true;
         }
     }

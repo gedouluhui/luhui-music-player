@@ -27,7 +27,7 @@ pub use limiter::{Limiter, LimiterStats};
 
 use std::os::raw::c_char;
 
-static VERSION: &[u8] = b"1.6.0\0";
+static VERSION: &[u8] = b"1.7.0\0";
 
 /// 返回核心版本字符串（静态存储，调用方不得释放）。
 #[no_mangle]

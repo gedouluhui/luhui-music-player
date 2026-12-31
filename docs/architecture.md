@@ -37,6 +37,8 @@ LuHui 是 Windows 本地音乐播放器。WinUI 3 原生外壳负责界面、队
 19. 解码与重采样同样有 Rust 进程内快速路径（Symphonia + 多相 Kaiser-sinc）：`_decode` 与 `_reader_loop` 先试原生，不支持/异常/变速/多声道时回退 FFmpeg 子进程；M4A 的 AAC 延迟由编辑列表 `elst` 对齐，Vorbis 中途定位回退 FFmpeg。
 20. 跨曲无缝接龙在引擎内完成：单一读线程把下一首 PCM 继续写入当前环形缓冲，帧流边界标记与下一首首个块原子落位，拉流口 `_pull_locked` 按标记分段处理 DSP 并在锁内切换当前曲目身份；控制面只通过 `track_seq` 感知交棒并更新队列索引，不再重发 `play`。
 21. ReplayGain 响度扫描是独立的本地测量任务（Rust 流式测量 + Python 多线程调度与按专辑块合并），结果只写 SQLite ReplayGain 列，不触碰音频文件；M3U 导入只接收上传文本/字节并在字符串层匹配曲库索引，服务端不读取歌单里列出的文件路径。
+22. CUE 分轨是数据库虚拟行：`path` 仅存唯一合成键，真实文件统一经 `db.audio_file_path` 解析，分轨区间由读线程帧上限与边界标记约束，因此与 1.6.0 的无缝接龙共用同一条单写者 PCM 管道。
+23. 曲库外直接打开（`/api/open_files`）使用会话级负 ID 临时曲目（内存注册表），与持久 `tracks` 表解耦；Explorer 二次双击经 `CurrentUserOnly` 命名管道把文件路径交给首实例统一处理，保证单实例同时只开一条解码与设备链。
 
 ## 后续模块化
 

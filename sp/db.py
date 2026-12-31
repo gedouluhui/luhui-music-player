@@ -188,6 +188,12 @@ _MIGRATIONS = {
         "replaygain_track_peak": "REAL",
         "replaygain_album_gain": "REAL",
         "replaygain_album_peak": "REAL",
+        # CUE 分轨：path 为合成唯一键（<真实文件>#cue=N），source_path 存真实音频路径
+        "is_cue": "INTEGER NOT NULL DEFAULT 0",
+        "source_path": "TEXT",
+        "cue_path": "TEXT",
+        "start_offset": "REAL NOT NULL DEFAULT 0",
+        "end_offset": "REAL NOT NULL DEFAULT 0",
     },
     "playlists": {"pinned": "INTEGER NOT NULL DEFAULT 0", "description": "TEXT"},
 }
@@ -406,8 +412,51 @@ TRACK_COLUMNS = (
     "id, path, title, artist, album, album_artist, genre, year, track_no, disc_no, duration,"
     " bitrate, sample_rate, bit_depth, channels, fmt, size, mtime, folder, filename, lyric_path,"
     " embedded_lyrics, playable, has_cover, cover_path, library_id, added_at, missing,"
-    " replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak"
+    " replaygain_track_gain, replaygain_track_peak, replaygain_album_gain, replaygain_album_peak,"
+    " is_cue, source_path, cue_path, start_offset, end_offset"
 )
+
+
+# ---------------------------------------------------------------- 会话级临时曲目（双击打开曲库外文件）
+# 负 ID 只活在内存：不进 tracks 表、不受扫描 reconcile 影响、不污染永久曲库；
+# 队列 meta JSON 以整数列表保存负 ID 在会话内可直接恢复，重启后自动过滤消失。
+_ADHOC_LOCK = threading.Lock()
+_ADHOC_TRACKS: Dict[int, Dict[str, Any]] = {}
+_ADHOC_BY_PATH: Dict[str, int] = {}
+_ADHOC_SEQ = [-1]
+
+
+def register_adhoc_track(path: str, meta: Dict[str, Any]) -> int:
+    key = normalize_path(path).lower()
+    with _ADHOC_LOCK:
+        existing = _ADHOC_BY_PATH.get(key)
+        if existing is not None and existing in _ADHOC_TRACKS:
+            # 文件可能改了标签/时长，刷新一次字典但保持同一负 ID 稳定
+            merged = dict(meta, id=existing, path=normalize_path(path), missing=0)
+            _ADHOC_TRACKS[existing] = merged
+            return existing
+        tid = _ADHOC_SEQ[0]
+        _ADHOC_SEQ[0] -= 1
+        row = dict(meta, id=tid, path=normalize_path(path), missing=0)
+        row.setdefault("favorite", False)
+        row.setdefault("plays", 0)
+        row.setdefault("has_cover", bool(row.get("has_cover") or False))
+        _ADHOC_TRACKS[tid] = row
+        _ADHOC_BY_PATH[key] = tid
+        return tid
+
+
+def get_adhoc_track(tid: int) -> Optional[Dict[str, Any]]:
+    with _ADHOC_LOCK:
+        r = _ADHOC_TRACKS.get(int(tid))
+        return dict(r) if r else None
+
+
+def audio_file_path(t: Optional[Dict[str, Any]]) -> str:
+    """曲目真实音频文件路径：CUE 分轨返回 source_path，其余返回 path。"""
+    if not t:
+        return ""
+    return str(t.get("source_path") or t.get("path") or "")
 
 
 def track_cols(prefix: str) -> str:
@@ -558,6 +607,8 @@ def purge_missing() -> int:
 
 
 def get_track(track_id: int) -> Optional[Dict[str, Any]]:
+    if int(track_id) < 0:
+        return get_adhoc_track(int(track_id))
     r = query_one(f"SELECT {TRACK_COLUMNS}, ctime FROM tracks WHERE id = ?", (track_id,))
     return _decorate(dict(r)) if r else None
 
@@ -608,21 +659,19 @@ def filter_tracks(
 
 
 def tracks_by_ids(ids: List[int], cols: str = TRACK_COLUMNS) -> List[Dict[str, Any]]:
-    """按给定顺序批量取多条，并按 500 个 id 分片以兼容 SQLite 变量上限。
-
-    以前这里是对每个 id 调 get_track()，而 get_track 里的 _decorate 每条又要发两条，
-    于是 500 首收藏 = 1501 条 SQL（实测，见 tools/scale_before.log）。收藏/历史/队列
-    都是「整屏都是行」的场景，N+1 在这种规模下就是主要耗时。
-    """
+    """按给定顺序批量取多条，并按 500 个 id 分片以兼容 SQLite 变量上限；负 ID 取自临时曲目表。"""
     ids = [int(i) for i in ids]
     if not ids:
         return []
+    pos_ids = [i for i in ids if i > 0]
     by: Dict[int, Any] = {}
     fav = set()
     plays: Dict[int, Any] = {}
     # SQLite 老构建的变量上限是 999；长队列不能靠一条巨型 IN 查询恢复。
-    for start in range(0, len(ids), _SQL_CHUNK):
-        chunk = ids[start:start + _SQL_CHUNK]
+    for start in range(0, len(pos_ids), _SQL_CHUNK):
+        chunk = pos_ids[start:start + _SQL_CHUNK]
+        if not chunk:
+            continue
         ph = ",".join("?" * len(chunk))
         by.update({int(r["id"]): dict(r) for r in
                    query(f"SELECT {cols} FROM tracks WHERE id IN ({ph})", chunk)})
@@ -631,8 +680,8 @@ def tracks_by_ids(ids: List[int], cols: str = TRACK_COLUMNS) -> List[Dict[str, A
         plays.update({int(r["track_id"]): r for r in query(
             f"SELECT track_id, COUNT(*) AS n, MAX(played_at) AS last FROM plays "
             f"WHERE track_id IN ({ph}) GROUP BY track_id", chunk)})
-    out = []
-    for tid in ids:                     # 保持调用方给的顺序（历史/队列/拖拽都靠它）
+    by_id: Dict[int, Dict[str, Any]] = {}
+    for tid in pos_ids:
         d = by.get(tid)
         if not d or d.get("missing"):
             continue
@@ -640,8 +689,13 @@ def tracks_by_ids(ids: List[int], cols: str = TRACK_COLUMNS) -> List[Dict[str, A
         pr = plays.get(tid)
         d["plays"] = int(pr["n"]) if pr else 0
         d["last_played"] = float(pr["last"]) if pr and pr["last"] else None
-        out.append(d)
-    return out
+        by_id[tid] = d
+    for tid in ids:
+        if tid < 0 and tid not in by_id:
+            ar = get_adhoc_track(tid)
+            if ar is not None:
+                by_id[tid] = ar
+    return [by_id[t] for t in ids if t in by_id]
 
 
 def scalar_map(ids: List[int], col: str) -> Dict[int, Any]:

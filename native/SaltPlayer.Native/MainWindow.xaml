@@ -1606,9 +1606,18 @@
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock x:Name="QualityBadge" Grid.Column="0" Text="" Style="{StaticResource CaptionText}"
-                                   VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,8,0"
-                                   TextTrimming="CharacterEllipsis" />
+                        <Grid Grid.Column="0" HorizontalAlignment="Stretch">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="QualityBadge" Grid.Column="0" Text="" Style="{StaticResource CaptionText}"
+                                       VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,8,0"
+                                       TextTrimming="CharacterEllipsis" />
+                            <Canvas x:Name="SpectrumCanvas" Grid.Column="1" Width="112" Height="28"
+                                    VerticalAlignment="Center" Margin="0,0,6,0" IsHitTestVisible="False"
+                                    AutomationProperties.Name="实时音频频谱" />
+                        </Grid>
                         <Button x:Name="VolumeButton" Grid.Column="1" Style="{StaticResource IconButtonStyle}" Width="32" Height="32"
                                 Click="Mute_Click" ToolTipService.ToolTip="静音">
                             <FontIcon x:Name="VolumeGlyph" Glyph="&#xE767;" FontSize="15" />

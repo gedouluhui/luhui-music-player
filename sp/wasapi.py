@@ -1050,6 +1050,16 @@ class ExclusiveStream:
               [ctypes.POINTER(ctypes.c_uint)], [ctypes.byref(p)])
         return p.value
 
+    def free_frames(self) -> int:
+        """设备缓冲当前还能接收多少帧（GetBufferSize - GetCurrentPadding）。
+
+        事件驱动独占泵必须在 _pull_locked 之前查它：若缓冲未满一拍就先拉数据再写失败，
+        会既丢一拍声音又把驱动偶发调度差异误报成「独占投递异常」回落到共享档。
+        """
+        if not self.buffer_frames:
+            return int(self.period_frames)
+        return max(0, int(self.buffer_frames) - int(self.padding()))
+
     def _fill(self, frames: int, data: Optional[bytes]) -> None:
         pp = ctypes.c_void_p(0)
         hr = to_hr(_call(self.rc, "rc.get_buffer", ctypes.c_long,

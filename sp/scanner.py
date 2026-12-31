@@ -10,7 +10,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import db
 from .config import AUDIO_EXTS, normalize_path
@@ -148,6 +148,132 @@ def walk_audio(root: str, max_files: int = 200_000,
     return found, complete
 
 
+def _walk_cues(root: str, blacklist: List[str]) -> List[str]:
+    """遍历曲库里的 .cue 文件（复用垃圾目录与黑名单剪枝规则）。"""
+    out: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        bl = blacklist
+        if bl and any(db.covers(b, dirpath) for b in bl):
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if not is_junk_dir(d)]
+        for fn in filenames:
+            if fn.lower().endswith(".cue"):
+                out.append(os.path.join(dirpath, fn))
+    return out
+
+
+def _ingest_cues(lib: Dict[str, Any], cue_files: List[str], grand: Dict[str, int],
+                 force: bool = False) -> Tuple[List[str], set]:
+    """把有效 CUE 展开为分轨入库；返回 (CUE 虚拟 path 清单, 被 CUE 覆盖的真实音频 path 小写键集合)。
+
+    - path 用 <真实路径>#cue=N 合成唯一键（跨扫描稳定 → 歌单/收藏引用不漂移）；
+      source_path 存真实音频路径、cue_path 存 .cue 路径、mtime/size 记 .cue 自身的变更时间，
+      所以 CUE 未变时完全跳过展开与写库（纯 SQL 取有效清单）。
+    - 展开失败的 CUE 不计入 covered → 原大文件照常作为普通曲目显示，绝不丢歌。
+    - 被有效 CUE 覆盖的原始大文件从本轮 _ingest 与 _reconcile 的保留清单里剔除：会被标
+      missing=1（列表不显示）而不是删除；删掉 CUE 后再扫，大文件自动复活显示。
+    """
+    from . import cue as cue_mod
+    now = time.time()
+    virtual_paths: List[str] = []
+    covered_keys: set = set()
+    base_meta_cache: Dict[str, Dict[str, Any]] = {}
+
+    def _base_meta(src: str) -> Dict[str, Any]:
+        if src not in base_meta_cache:
+            row = db.query_one("SELECT * FROM tracks WHERE lower(path) = lower(?) LIMIT 1", (src,))
+            if row is not None:
+                base_meta_cache[src] = dict(row)
+            else:
+                try:
+                    base_meta_cache[src] = read_track_metadata(src)
+                except Exception:
+                    base_meta_cache[src] = {}
+        return base_meta_cache[src]
+
+    for cue_file in cue_files:
+        try:
+            st = os.stat(cue_file)
+            cnorm = normalize_path(cue_file)
+        except OSError:
+            continue
+        if not force:
+            agg = db.query_one(
+                "SELECT COUNT(*) AS n, MAX(mtime) AS m, MAX(size) AS s FROM tracks WHERE cue_path = ?",
+                (cnorm,))
+            if agg and int(agg["n"] or 0) > 0 and agg["m"] is not None \
+                    and abs(float(agg["m"]) - st.st_mtime) < 1e-6 and int(agg["s"] or 0) == int(st.st_size):
+                rows = db.query("SELECT path, source_path FROM tracks WHERE cue_path = ? AND COALESCE(missing,0)=0", (cnorm,))
+                # 若上一轮被 _reconcile 标 missing 的 CUE 行已复活，这里也能取回
+                if not rows:
+                    rows = db.query("SELECT path, source_path FROM tracks WHERE cue_path = ?", (cnorm,))
+                for r in rows:
+                    virtual_paths.append(str(r["path"]))
+                    if r["source_path"]:
+                        covered_keys.add(normalize_path(str(r["source_path"])).lower())
+                continue
+        try:
+            exp = cue_mod.parse_cue(cue_file)
+        except Exception as e:
+            _note_error(f"跳过无效 CUE ({os.path.basename(cue_file)}): {e}")
+            continue
+        trks = exp.get("tracks") or []
+        if not trks:
+            continue
+        for t in trks:
+            covered_keys.add(normalize_path(t["source_path"]).lower())
+        stmts: List[tuple] = []
+        for t in trks:
+            src = t["source_path"]
+            bm = _base_meta(src)
+            vp = cue_mod.virtual_track_path(src, int(t["number"]))
+            virt_paths_local = vp
+            virtual_paths.append(virt_paths_local)
+            genre = t.get("genre") or bm.get("genre")
+            meta = {
+                "path": vp,
+                "source_path": src,
+                "cue_path": cnorm,
+                "is_cue": 1,
+                "start_offset": float(t["start_offset"]),
+                "end_offset": float(t.get("end_offset") or 0.0),
+                "duration": float(t["duration"]),
+                "title": t["title"],
+                "artist": t["artist"],
+                "album": t.get("album") or exp.get("album") or "",
+                "album_artist": t.get("album_artist") or t["artist"],
+                "genre": genre or "",
+                "year": t.get("year") or bm.get("year"),
+                "track_no": int(t["number"]),
+                "disc_no": int(t.get("disc_no") or 1),
+                "bitrate": int(bm.get("bitrate") or 0),
+                "sample_rate": int(bm.get("sample_rate") or 0),
+                "bit_depth": int(bm.get("bit_depth") or 0),
+                "channels": int(bm.get("channels") or 0),
+                "fmt": bm.get("fmt") or os.path.splitext(src)[1].lstrip(".").lower(),
+                "size": int(st.st_size),
+                "mtime": float(st.st_mtime),
+                "ctime": float(st.st_ctime),
+                "folder": os.path.dirname(src),
+                "filename": os.path.basename(src),
+                "lyric_path": "",
+                "embedded_lyrics": "",
+                "playable": 1,
+                "has_cover": int(bm.get("has_cover") or 0),
+                "cover_path": bm.get("cover_path"),
+                "library_id": lib["id"],
+            }
+            stmts.extend(db.upsert_statements(meta, now))
+            if len(stmts) >= 400:
+                db.batch(stmts)
+                stmts.clear()
+        if stmts:
+            db.batch(stmts)
+        grand["added"] += len(trks)
+    return virtual_paths, covered_keys
+
+
 def _scan_data_locked(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -188,7 +314,16 @@ def scan_library(library_id: Optional[int] = None, include_unsupported: bool = F
             if entry is None:
                 continue
             files, complete = entry
-            _ingest(lib, files, known, include_unsupported, grand, force)
+            cue_files = _walk_cues(lib["path"], bl)
+            cue_vpaths, covered_keys = ([], set())
+            if cue_files:
+                try:
+                    cue_vpaths, covered_keys = _ingest_cues(lib, cue_files, grand, force)
+                except Exception as e:
+                    _note_error(f"CUE 分轨处理异常: {type(e).__name__}: {e}")
+                    cue_vpaths, covered_keys = [], set()
+            plain_files = [f for f in files if normalize_path(f).lower() not in covered_keys]
+            _ingest(lib, plain_files, known, include_unsupported, grand, force)
             if not complete:
                 # 残缺清单只能用来「加/更新」，不能用来判定谁不见了。
                 _note_error(f"跳过失效标记: {lib['name']} 本轮遍历不完整（无权限或被截断）")
@@ -198,7 +333,7 @@ def scan_library(library_id: Optional[int] = None, include_unsupported: bool = F
                 # 这种「全空」更可能是环境问题而不是用户真删光了；force 可显式覆盖。
                 _note_error(f"跳过失效标记: {lib['name']} 本轮扫描到 0 个文件（可能是磁盘未挂载）")
                 continue
-            _reconcile(lib, files, grand)
+            _reconcile(lib, plain_files + cue_vpaths, grand)
         db.set_meta("last_scan_at", time.time())
         # 派生封面只增不减；扫描收尾顺手把目录压回配额。失败绝不能让扫描报错。
         try:

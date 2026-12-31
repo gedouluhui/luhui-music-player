@@ -2128,6 +2128,33 @@ def test_exclusive_pump():
               st.closed is True and st.dead_tid == th.ident,
               "closed=%s 放手线程=%s 泵线程=%s" % (st.closed, st.dead_name, th.name))
 
+        # 独占缓冲满空间保护：设备缓冲未腾出整周期空间时不得从环里拉走 PCM 再丢弃
+        _arm(e)
+        _feed_ring(e, 200, period=441)
+        st_sp = _FakeStream(period=441)
+        st_sp.free_seq = [0, 0, 0, 441]
+
+        def _space_fn():
+            if st_sp.free_seq and len(st_sp.free_seq) > 1:
+                return st_sp.free_seq.pop(0)
+            return 441
+        st_sp.free_frames = _space_fn
+        with e._ex_lock:
+            e._ex = st_sp
+        with e._lock:
+            e._consumed = 0
+            e._underruns = 0
+            avail0_sp = e._frames_avail
+        e._ex_space_skips = 0
+        _run_pump(e, 0.15)
+        with e._lock:
+            c_sp = e._consumed
+            avail1_sp = e._frames_avail
+        # 守恒：环里消失的每一帧都必须被计入 consumed 送进设备（淡出尾不占环，因此不把 written 算进来）
+        check("设备缓冲满（free=0）时跳过取数不丢样本，环内减少量与 consumed 守恒",
+              e._ex_space_skips >= 3 and c_sp > 0 and (avail0_sp - avail1_sp) == c_sp,
+              f"skips={e._ex_space_skips} consumed={c_sp} ring_delta={avail0_sp - avail1_sp}")
+
         # 空环（解码供不上）：铺静音 + 记 underrun，两件事都要有且分得开。
         # 这里必须换**一条新流**：上一条已经被退出那根泵放掉了（正是上面那条判据要的），
         # 拿它继续量「这一趟投没投静音」就会把「流已交还」误读成「泵没干活」。

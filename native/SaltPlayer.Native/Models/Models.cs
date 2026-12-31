@@ -392,6 +392,21 @@ public sealed class TrackResponse
     [JsonPropertyName("track")] public Track? Track { get; set; }
 }
 
+public sealed class OpenFilesResponse
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("tracks")] public List<Track> Tracks { get; set; } = new();
+    [JsonPropertyName("count")] public int Count { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+public sealed class SpectrumResponse
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("bands")] public List<double> Bands { get; set; } = new();
+    [JsonPropertyName("peaks")] public List<double>? Peaks { get; set; }
+}
+
 public sealed class M3uImportResponse
 {
     [JsonPropertyName("ok")] public bool Ok { get; set; }
