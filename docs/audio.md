@@ -43,7 +43,7 @@
 ## 无缝接龙与响度分析（1.6.0）
 
 - **样本级无缝接龙**：`queue_next` 只登记预挂；读线程到本曲 EOF 时认领下一首并继续向同一个 `_chunks` 喂数据；边界标记与 B 首个非空块在 `_feed` 的同一把 `_cond` 锁中落位（`at = _fed_total`）。` _pull_locked` 按标记切分小段分别过 `_process_block`（各自曲目的 ReplayGain/下混预留生效），过界时在锁内原子更新 `path`/`track_id`/`duration`，`track_seq` 加一，不碰设备流、不返回 `paComplete`、不进入 `'eof'`。EQ、交叉馈电与限幅器状态连续跨曲保留，限幅器延迟 D 只在整条流起点补偿一次、尾补零只在最终 EOF 补一次。
-- **认领窗口**：读线程读到文件尾后，若环内剩余未播缓冲 > 0.4 s，最多等 0.35 s 让迟到的 `queue_next` 到达（解决 Rust 几毫秒解码完整首短歌导致的竞态）；窗口退出才 `_mark_eof`。
+- **认领窗口**：读线程读到文件尾后，只要环内剩余未播缓冲 > 0.25 s 就保持待命（句柄已关、睡眠轮询，暂停时不按余量退出）等待 `queue_next`；环尾余量降到 ≤ 0.25 s 才 `_mark_eof`——多跳预挂（B 播到一半再挂 C）不受墙钟窗口限制。
 - **ReplayGain 2.0 响度扫描**：`src/loudness.rs` 实现 K 加权与两级门控（−70 LUFS 绝对门、−10 LU 相对门，400 ms 块 75% 重叠）以及 4× 过采样真峰；`sp/loudness.py` 多线程并发扫描并按连续专辑段合并块功率算精确专辑响度，以 −18 LUFS 参考值折算增益写入 `replaygain_track_gain/peak` 与 `replaygain_album_gain/peak`，不修改原文件标签；已有标签走 `_replaygain_db`（含 preamp、正增益峰值上限 0.98 倍与 ±24 dB 限幅）。
 
 ## 待真机验收

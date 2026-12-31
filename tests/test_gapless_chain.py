@@ -343,6 +343,53 @@ class TestReaderLoopChain(unittest.TestCase):
         self.assertEqual(e._track_seq, 1, "never hand off to an undecodable track")
         self.assertIsNone(e._error, "bad next file must not poison current track error state")
 
+    def test_three_track_multihop_when_first_two_fit_in_ring(self):
+        # 打包 E2E 抓到的场景：A+B 一起装进环，B 还没轮到播读线程就到 B 解码 EOF；
+        # 只有在 track_seq 真正跳到 B（A 播完那一刻）才预挂 C —— C 也必须被接进同一环无缝播放。
+        import subprocess as sp_mod
+        c_path = os.path.join(self.tmp.name, "c.wav")
+        ff = audioplay.NativeEngine.ffmpeg_exe()
+        sp_mod.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "sine=frequency=220:sample_rate=48000:duration=0.3",
+                    "-c:a", "pcm_s16le", c_path], check=True)
+        e = _engine(rate=48000, ch=2)
+        e._path = self.a_path
+        e._max_frames = 48000 * 8      # 大到 A(0.5s)+B(0.4s) 都直接进环，模拟快解码
+        r1 = e.queue_next(self.b_path, track_id=2, duration=0.4, rate=48000, ch=2, allow_no_stream=True)
+        self.assertTrue(r1["ok"])
+        got = []
+        queued_c = [False]
+
+        def puller():
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 6.0:
+                with e._lock:
+                    o, f, _k = e._pull_locked(997)   # 模拟设备拉数消耗环
+                    if f:
+                        got.append(o[:f].copy())
+                    seq_now = e._track_seq
+                    ended_now = e._ended and e._frames_avail == 0
+                    cur_path = e._path
+                if seq_now == 2 and not queued_c[0] and f:
+                    # 已经交棒到 B：此刻再预挂 C（C 指向当前 B 的 path）
+                    queued_c[0] = True
+                    e.queue_next(c_path, track_id=3, duration=0.3, rate=48000, ch=2, allow_no_stream=True)
+                if ended_now:
+                    return
+                time.sleep(0.0005)
+
+        t = threading.Thread(target=puller, daemon=True)
+        t.start()
+        e._reader_loop(self.a_path, 0.0, 48000, 2, 1.0, 0)
+        t.join(6.0)
+        self.assertTrue(queued_c[0])
+        y = np.concatenate(got, axis=0)
+        self.assertEqual(e._track_seq, 3, f"expected 3 segments chained, got track_seq={e._track_seq}, len={len(y)}")
+        self.assertEqual(e._track_id, 3)
+        self.assertTrue(e._ended)
+        # 三段总长 ≈ 0.5 + 0.4 + 0.3 s（WAV 解码精确整数帧 24000/19200/14400）
+        self.assertAlmostEqual(len(y), 24000 + 19200 + 14400, delta=8, msg=f"total frames={len(y)}")
+
     def test_play_and_seek_and_stop_invalidate_markers(self):
         e = _engine()
         e._feed(np.ones((1000, 2), np.float32), 0)

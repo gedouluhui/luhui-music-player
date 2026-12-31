@@ -11,7 +11,7 @@
   - **同一输出流、同一环形、同一解码驱动**：读线程读到本曲 EOF 时认领预挂的下一首，直接把 B 的 PCM 接着喂进同一个 `_chunks`（原生解码进程内秒开，无 ffmpeg 冷启动；不支持格式回退 ffmpeg 仍同环接续）。
   - **帧流原子边界标记**：标记与 B 的首个非空 PCM 块在 `_feed` 的同一把 `_cond` 锁里落位（`at = _fed_total`），`_pull_locked` 按标记分段取数——每段只过本曲的 ReplayGain / 下混预留 DSP，越过标记时在锁内原子切换曲目身份（`path` / `track_id` / `duration` / `_track_seq` 递增）并继续取下一首，回调不返回 `paComplete`、流不停、不重挂 priming。
   - **滤波器状态连续跨曲**：EQ 二阶节、交叉馈电延时线与限幅器状态不在边界清零；限幅器延迟 D 帧只在整条流起点补偿一次、尾补零也只在最终 EOF 补一次。
-  - **短歌/快解码竞态的认领窗口**：进程内解码一首 2.5 s FLAC 只要几毫秒，环里还有数秒未播时读线程会在 EOF 后最多等待 0.35 s（且环内剩余未播 > 0.4 s 才等）让 `queue_next` 到达。
+  - **短歌/快解码竞态的认领窗口**：进程内解码一首 FLAC 只要几毫秒，小歌可能连同下一首一起装进环里、提前到解码 EOF；读线程在解码到 EOF 后按**环内剩余未播缓冲**待命（解码句柄与 ffmpeg 子进程均已关闭，纯睡眠轮询）——只要未播余量 > 0.25 s 就持续等待下一份预挂（暂停时不按余量退出），余量见底才 `_mark_eof`，保证多跳接龙在 B 播到跟前再预挂 C 也能接上；读线程已退出时 `queue_next` 如实回 `fallback`。
   - **兜底与防护**：`crossfade_sec > 0`、变速 ≠ 1、独占输出格式/位深/抖动不一致、流未活动时 `queue_next` 如实返回 `fallback` 并走原 ended→play 路径；`expect_path` 拒绝乱序迟到的旧 `queue_next` 污染新曲预挂；手动 `play`/`stop`/`seek` 清理旧标记；下一首损坏/打不开时**本曲尾巴照常完整播完**再正常 ended。
   - **两端控制面接入**：`web/app.js` 与 WinUI `PlayerService` 识别 `track_seq` 跳变后只同步曲目索引/歌名/封面/歌词/历史，**不重发 `play`**；支持 `one_loop` 单曲无缝循环与队列/模式变更自愈重挂。
   - 真机实测（本机 WASAPI 共享 96 kHz，`SALTPLAYER_SILENCE=1` 静音验收）：A(2.5 s) 接 B(2.0 s) 全程总耗时 **4.496 s**（理论 4.500 s），交接时 `ended` 全程 False、`playing` 全程 True、underrun 增量 **0**。
@@ -38,7 +38,7 @@
 
 - 网页「音频引擎」下拉原生档文案更新为「Rust 解码/DSP → WASAPI」。
 - 修复 HTTP 超限请求体（> 4 MB）返回 413 时被 TCP RST 冲掉导致客户端收到 10053 连接中止的问题：发送 413 前限时排干已声明正文（上限 32 MB）并显式带 `Connection: close`（`test_api_hardening.py` 新增真实 HTTP 回归）。
-- 新增回归：`test_gapless_chain.py`（8 条）、`test_m3u_import.py`（5 条）、`test_loudness_scan.py`（Rust 对表 + 扫描入库与 `_replaygain_db` 生效）；`test_review_fixes.py` 静态检查目标更新到重构后的 `_read_one_track`。Rust 单测 18 条全过。
+- 新增回归：`test_gapless_chain.py`（9 条）、`test_m3u_import.py`（5 条）、`test_loudness_scan.py`（Rust 对表 + 扫描入库与 `_replaygain_db` 生效）；`test_review_fixes.py` 静态检查目标更新到重构后的 `_read_one_track`。Rust 单测 18 条全过。
 
 ## [1.5.0] - 2026-12-31
 

@@ -1723,6 +1723,11 @@ class NativeEngine:
                 return {"ok": True, "cleared": True}
             if not self._path or self._ended:
                 return {"ok": False, "fallback": "not_playing"}
+            rd = self._reader
+            if self._eof and rd is not None and not rd.is_alive():
+                # 解码线程已退出且已标记最终 EOF：如实回 fallback 让前端走 ended→play 兜底，
+                # 绝不返回 ok=True 却没人接龙。
+                return {"ok": False, "fallback": "reader_finished"}
             # 注：不能因 _eof=True 拒绝——进程内解码几秒就能读完整首小歌（环里还有数秒未播），
             # _eof 只代表「当前文件解码到头」，不代表「耳朵已经听完」。
             if float(crossfade_sec or 0.0) > 0:
@@ -1771,29 +1776,36 @@ class NativeEngine:
                     "path": self._path, "queued_path": str(path)}
 
     def _await_next_spec(self, gen: int, cur_path: str,
-                         max_wait_s: float = 0.35, min_buf_s: float = 0.4) -> Optional[Dict[str, Any]]:
-        """本曲解码到 EOF 后、落 _mark_eof 之前的「下一首预挂认领窗口」。
+                         min_tail_s: float = 0.25) -> Optional[Dict[str, Any]]:
+        """本曲解码到 EOF、落 _mark_eof 之前的接龙待命窗口（按环内剩余未播计量，不按固定墙钟）。
 
-        为什么非有不可：Rust 原生解码一首 2.5 s 的 FLAC 只要几毫秒，而环容量在 96 kHz 下
-        有约 4 秒——整首歌会在「前端起播响应还没走完 HTTP 来回」之前就解码完。如果一读完
-        文件立刻 _mark_eof，所有短于环容量的歌都永远接不上龙。
-        窗口严格受两条闸保护：
-          · 环里未播余量 > min_buf_s（0.4 s）才等——快见底了绝不多等一拍去冒险；
-          · 最长 max_wait_s（0.35 s）——控制面不给预挂就照常 _mark_eof 收尾，绝不死等。
+        为什么必须按环内余量等：小歌可能两首一起装进 ~4s 的环里，读线程在 B 还有 2s 才轮到播时
+        就已经把 B 解码完了；若只给固定墙钟窗口，B 还没开声读线程就退出并把 _eof 顶真，后面
+        到 B 播时再预挂 C 就没人接了（多跳接龙断链已在打包产物 E2E 实测复现）。进入这里之前
+        解码器/子进程已经全部关闭，这里只是睡眠轮询、不占任何句柄：
+          · 环内未播余量 > min_tail_s（0.25 s）时持续待命，下一首随时能接到队尾；
+          · 余量降到 ≤ min_tail_s 才落 _mark_eof，正常收尾时点分毫不差；
+          · 暂停时不按余量收尾（暂停不消耗音频）；另有绝对安全帽 + _stop_evt + _gen 门兜底。
         """
+        with self._lock:
+            rem_s0 = self._frames_avail / float(max(1, int(self._rate)))
         t0 = time.monotonic()
+        hard_cap = max(2.0, min(60.0, rem_s0 * 3.0))
         while not self._stop_evt.is_set() and gen == self._gen:
             nxt = self._claim_next_spec(gen, cur_path)
             if nxt is not None:
                 return nxt
             with self._lock:
                 rem_s = self._frames_avail / float(max(1, int(self._rate)))
-                ended_now = self._ended or self._paused
-            if rem_s <= min_buf_s or ended_now:
+                ended_now = self._ended
+                paused_now = self._paused
+            if ended_now:
                 break
-            if time.monotonic() - t0 >= max_wait_s:
+            if not paused_now and rem_s <= min_tail_s:
                 break
-            time.sleep(0.005)
+            if time.monotonic() - t0 >= hard_cap:
+                break
+            time.sleep(0.02 if paused_now else 0.005)
         return None
 
     def _claim_next_spec(self, gen: int, cur_path: str) -> Optional[Dict[str, Any]]:
@@ -1803,10 +1815,6 @@ class NativeEngine:
                 return None
             spec = self._next_spec
             if not spec:
-                return None
-            prev = spec.get("prev_path")
-            if prev and prev != cur_path:
-                self._next_spec = None
                 return None
             self._next_spec = None
             return spec
