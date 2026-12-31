@@ -50,6 +50,13 @@ class TestInstallerScript(unittest.TestCase):
         self.assertIn('panic = "unwind"', cargo)
         self.assertNotIn('panic = "abort"', cargo)
 
+    def test_files_section_has_no_duplicate_targets(self):
+        # 便携目录内已含 LICENSE/SOURCE.txt/licenses/，再单独从 RepoRoot 声明同目标会让 ISCC 报重复目标
+        files_block = self.iss.split("[Files]")[1].split("[Icons]")[0]
+        src_lines = [ln for ln in files_block.splitlines() if ln.strip().startswith("Source:")]
+        self.assertEqual(len(src_lines), 1, src_lines)
+        self.assertIn('"{#SourceDir}\*"', src_lines[0])
+
     def test_per_user_install_and_modern_associations_no_userchoice_hack(self):
         self.assertIn("PrivilegesRequired=lowest", self.iss)
         self.assertIn("DefaultDirName={localappdata}\\Programs\\LuHuiMusic", self.iss)

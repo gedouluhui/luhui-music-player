@@ -56,11 +56,9 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："
 
 [Files]
+; 便携暂存目录里已由 build_portable.ps1 放入 LICENSE / THIRD_PARTY_NOTICES.md / SOURCE.txt / licenses/，
+; 这里只列一次整树，避免同一目标文件从两个不同源路径重复声明导致 ISCC 报“重复目标”错误。
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#RepoRoot}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#RepoRoot}\SOURCE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#RepoRoot}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
