@@ -4736,7 +4736,7 @@ public sealed partial class MainWindow : Window
         var st = _boot?.Stats;
         AboutStats.Text = st is null ? "" :
             $"{st.Tracks:N0} 首 · {st.Albums:N0} 专辑 · {st.Artists:N0} 艺术家 · {FormatLong(st.Duration)}";
-        AboutEngine.Text = "音频引擎：ffmpeg 浮点解码 → WASAPI（原生）";
+        AboutEngine.Text = "音频引擎：Rust 原生解码/DSP → WASAPI · ffmpeg 回退";
     }
 
     // ---- 外观 ----

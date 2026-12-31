@@ -1,9 +1,13 @@
 [package]
 name = "salt-audio"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 description = "LuHui Music real-time DSP core: 10-band EQ, true-peak limiter, dither and PCM packing"
 license = "GPL-3.0-only"
+
+[dependencies]
+# 纯 Rust 解码与重采样：无 C 依赖，能随 x86_64-pc-windows-gnu 自包含链接。
+symphonia = { version = "0.5", default-features = false, features = ["flac", "wav", "pcm", "mp3", "aac", "alac", "isomp4", "ogg", "vorbis"] }
 
 [lib]
 name = "salt_audio"

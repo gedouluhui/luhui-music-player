@@ -87,6 +87,22 @@ python tools/test_audioplay.py
 - 便携包清单新增 `backend/sp/bin/salt_audio.dll` 必需项；缺少该文件的包在 `verify_portable.py` 直接判失败。
 - DLL 未构建时对照用例整类跳过（不把跳过写成通过）；CI 在 Windows 作业里先 `cargo build` 再跑单元测试。
 
+## 1.5.0 原生解码/重采样与接口边界回归
+
+```bash
+cargo test --release --manifest-path native/salt-audio/Cargo.toml
+python -m unittest discover -s tests -p "test_native_decoder.py" -v
+python -m unittest discover -s tests -p "test_cover_pipeline.py" -v
+python -m unittest discover -s tests -p "test_api_hardening.py" -v
+```
+
+- 解码矩阵：WAV/FLAC/MP3/AAC-M4A/ALAC/Ogg 在原生率与重采样率下帧数精确等于呈现时长（0.6s → ±2 帧）、与 FFmpeg 解码对齐且窗口 SNR 达标（无损同率 ≥100 dB、重采样 ≥60 dB）；AAC 编辑列表尾垫差异不在窗口内。
+- 定位：WAV/FLAC/MP3/M4A/ALAC 在 0.234s 处定位与 `ffmpeg -ss` 逐样本对齐；Vorbis 中途定位返回 None（回退 FFmpeg）；坏文件/缺文件返回 None。
+- 引擎：`_reader_loop` 原生路径把 `ffmpeg_exe` 换成抛错哨兵仍能完整解码 0.6s FLAC（证明进程内解码）；`_decode` 在 `open_decoder` 返回 None 时回退 FFmpeg 且结果一致；变速 2× 必须走 FFmpeg 滤镜（`open_decoder` 被调用即失败）。
+- 探针：六种格式真实采样率/声道/位深/时长；坏文件返回 None；`probe_stream_facts` 原生命中时不调用 `subprocess.run`，回退时解析 ffmpeg 摘要。
+- 接口边界：非对象 JSON 根→空请求；`/api/playback`/`/api/settings` 非对象 400；歌单/智能歌单名与歌词/曲库路径类型校验；越界 `track_id` 不写入播放快照。全量 POST 字段类型模糊测试（817 例）无 500。
+- 封面：EXIF orientation=6 的 800×400 封面派生为 120×240（摆正后再缩放）；alpha PNG 保持 PNG；小图不放大；坏图回退原图。
+
 ## 验收纪律
 
 - 新行为先写失败测试，再实现。

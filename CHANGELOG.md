@@ -2,6 +2,31 @@
 
 所有显著变更记录在此。版本遵循 SemVer。
 
+## [1.5.0] - 2026-12-31
+
+### Rust 原生解码与重采样
+
+- 新增进程内解码器（Symphonia 0.5，纯 Rust）：FLAC / WAV / MP3 / AAC(M4A) / ALAC / Ogg Vorbis 在 `salt_audio.dll` 内直接解码，不再为每首歌/每次拖动启动 ffmpeg 子进程。
+  - 起播首块：FLAC 约 0.1–0.4 ms（ffmpeg 子进程约 28 ms）；15 s 处定位约 0.6 ms（ffmpeg 约 28 ms）；整轨解码 30 s FLAC 44.1k 约 10 ms（ffmpeg 约 60 ms）。
+  - 精确 gapless：`FormatOptions.enable_gapless` 裁剪 MP3 (LAME/Xing) 延迟/尾垫；M4A/AAC 自解析 `moov/trak/edts/elst` 编辑列表（media_time/segment_duration）对齐呈现时长，AAC 不再带 1024 帧前导静音。
+  - 样本级定位：`SeekMode::Accurate` + 按实际落点丢帧，与 `ffmpeg -ss` 输出逐样本对齐（WAV/FLAC/MP3/M4A/ALAC 实测偏差 0 帧）；Vorbis 中途定位明确回退 FFmpeg（Symphonia 0.5 缺预滚状态）。
+  - 声道：单声道→立体声按 FFmpeg 同口径乘 1/√2；多声道源（>2）仍交 FFmpeg 做下混（保持下混真峰口径）。
+  - 仅常速（速度≠1）、DLL 不可用、格式不支持（Opus/APE/DSD/WMA 等）或损坏文件自动回退 FFmpeg 子进程；`_reader_loop` 原生路径完全不调用 `ffmpeg.exe`。
+- 新增多相 Kaiser-sinc 重采样（`src/resample.rs`）：按 `dst/src = L/M` 约分后预计算 L 个相位权重并逐相位直流归一到 1，K=128 / β=10 / cutoff 0.96，阻带混叠抑制约 −100 dB；相位表按采样率对全局缓存。44.1↔48/96/192k 实测与 ffmpeg aresample 误差约 −101 dB（仅滤波器滚降差异），输出帧数 `round(输入×比率)`；非标准怪异采样率（约分相位 >2048）明确回退 FFmpeg。
+- 新增 `salt_probe_file`：进程内读文件头/首包返回真实采样率/声道/位深/时长；`metadata.probe_stream_facts` 优先使用（m4a 首播省掉一次 ffmpeg 启动），E-AC3 等 Symphonia 不支持的编码回退 ffmpeg 摘要。
+- 工程：`sp/audio_rs.py` 增加 `NativeDecoder` 与 `probe_file`；`audioplay._decode`（预览/预解码下一首）与 `_reader_loop` 接入原生快速路径，失败自动回退；`tests/test_native_decoder.py` 10 条对照（格式/重采样/定位/无 ffmpeg 解码/回退/变速仍走 ffmpeg）。
+- 依赖与许可：引入 Symphonia 0.5.5（MPL-2.0）及少量 MIT/Apache/BSD 传递依赖；`THIRD_PARTY_NOTICES.md` 已补 Rust 组件清单；DSP/限幅/打包核心仍无外部依赖。
+
+### 封面派生画质
+
+- 封面缩略图（list/thumb/art/full）缩放由 BILINEAR 升级为 LANCZOS（`reducing_gap=3.0` 保持两步降采样速度），并先按 EXIF Orientation 摆正再缩放；带旋转标记的手机封面不再横躺，边缘更锐利。
+
+### 接口健壮性与界面
+
+- 修复接口层畸形输入触发 500 的一类问题：非对象 JSON 根（`null`/`[]`/`123`/`"str"`）按空请求处理；`/api/playback`、`/api/settings` 对非对象字段返回 400；歌单/智能歌单名、歌词路径、曲库路径必须为字符串（否则 400）；越界数值（32 字节大整数/1e308）与 SQLite 64 位溢出统一回 400 而非 500；`playback.report` 拒绝越界 `track_id`。
+- 原生壳「关于」音频引擎说明更新为「Rust 原生解码/DSP → WASAPI · ffmpeg 回退」；README 同步新能力与性能数据。
+- 新增回归：`tests/test_api_hardening.py`、`tests/test_cover_pipeline.py`，并扩充解码器/探测对照矩阵。
+
 ## [1.4.0] - 2026-12-31
 
 ### Rust 音频核心

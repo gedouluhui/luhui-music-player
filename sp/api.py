@@ -761,9 +761,12 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         raw = self.rfile.read(n)
         try:
-            return json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
         except Exception:
             return {}
+        # JSON 根不是对象（null / [] / 123 / "str"）与坏 JSON 同口径：当成空请求处理。
+        # 不这么做的话每个 handler 的 body.get(...) 都会抛 AttributeError 变成 500。
+        return data if isinstance(data, dict) else {}
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         if not self._guard():
@@ -793,7 +796,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "cursor_stale"}, 409)
         except _CursorError:
             return self._json({"ok": False, "error": "invalid_cursor"}, 400)
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, OverflowError):
             return self._json({"error": "invalid request"}, 400)
         except Exception:
             # 详情只进本地 stderr 日志；响应里不回异常文本（可能带绝对路径/内部状态）。
@@ -941,12 +944,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(reveal_in_explorer(body.get("path") or ""))
             return self._json(_window_hook(name))
         if path == "/api/playback":
-            playback.report(body.get("playback") or body)
+            pb = body.get("playback") if "playback" in body else body
+            if not isinstance(pb, dict):
+                return self._json({"error": "invalid request"}, 400)
+            playback.report(pb or {})
             return self._json({"reported": True, **self._playback()})
         if path == "/api/native":
             return self._json(self._native_post(body))
         if path == "/api/settings":
-            return self._json({"ok": True, "settings": save_settings(body.get("settings") or body)})
+            patch = body.get("settings") if "settings" in body else body
+            if not isinstance(patch, dict):
+                return self._json({"error": "invalid request"}, 400)
+            return self._json({"ok": True, "settings": save_settings(patch)})
         if path == "/api/backup/create":
             try:
                 created = backup.create_backup()
@@ -1021,7 +1030,10 @@ class Handler(BaseHTTPRequestHandler):
                 _remember_picked_file(str(picked))
             return self._json({"ok": True, "path": picked})
         if path == "/api/library/add":
-            p = (body.get("path") or "").strip().strip('"')
+            raw_path = body.get("path")
+            if not isinstance(raw_path, str):
+                return self._json({"ok": False, "error": "路径为空"}, 400)
+            p = raw_path.strip().strip('"')
             if not p:
                 return self._json({"ok": False, "error": "路径为空"}, 400)
             np = normalize_path(p)
@@ -1058,6 +1070,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/excludes/remove":
             return self._json(db.remove_blacklist(str(body.get("path") or "").strip()))
         if path == "/api/smart_playlists":
+            if not isinstance(body.get("name"), str):
+                return self._json({"ok": False, "error": "智能歌单名称必须是字符串"}, 400)
             try:
                 sid = db.create_smart_playlist(body.get("name") or "", body.get("rule") or {})
             except rules.RuleError as exc:
@@ -1067,6 +1081,8 @@ class Handler(BaseHTTPRequestHandler):
                                   409 if "已存在" in str(exc) else 400)
             return self._json({"ok": True, "id": sid, "items": db.list_smart_playlists()})
         if path == "/api/smart_playlists/save":
+            if not isinstance(body.get("name"), str):
+                return self._json({"ok": False, "error": "智能歌单名称必须是字符串"}, 400)
             try:
                 db.update_smart_playlist(int(body["id"]), body.get("name") or "", body.get("rule") or {})
             except rules.RuleError as exc:
@@ -1086,12 +1102,16 @@ class Handler(BaseHTTPRequestHandler):
             except rules.RuleError as exc:
                 return self._json({"ok": False, "error": str(exc)}, 400)
         if path == "/api/playlists":
+            if not isinstance(body.get("name"), str):
+                return self._json({"ok": False, "error": "歌单名称必须是字符串"}, 400)
             try:
                 pid = db.create_playlist(body.get("name") or "")
             except ValueError as e:
                 return self._json({"ok": False, "error": "歌单名称为空或已存在"}, 409)
             return self._json({"ok": True, "id": pid, "items": db.list_playlists()})
         if path == "/api/playlists/rename":
+            if not isinstance(body.get("name"), str):
+                return self._json({"ok": False, "error": "歌单名称必须是字符串"}, 400)
             try:
                 db.rename_playlist(int(body["id"]), body.get("name") or "")
             except (KeyError, TypeError, ValueError) as exc:
@@ -1144,7 +1164,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/queue":
             return self._json({"ok": True, **self._save_queue(body)})
         if path == "/api/lyrics/attach":
-            return self._json(self._attach_lyric(int(body["track_id"]), body.get("path") or ""))
+            lp = body.get("path")
+            if lp is not None and not isinstance(lp, str):
+                return self._json({"ok": False, "error": "歌词路径必须是字符串"}, 400)
+            return self._json(self._attach_lyric(int(body["track_id"]), lp or ""))
         if path == "/api/lyrics/save":
             return self._json(self._save_lyric_text(int(body.get("track_id") or 0),
                                                     str(body.get("text") or "")))
@@ -1167,7 +1190,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "payload too large", "limit": MAX_BODY_BYTES}, 413)
         except BrokenPipeError:
             pass
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return self._json({"error": "invalid request"}, 400)
         except Exception:
             import traceback

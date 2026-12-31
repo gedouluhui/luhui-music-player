@@ -34,6 +34,7 @@ LuHui 是 Windows 本地音乐播放器。WinUI 3 原生外壳负责界面、队
 16. 侧栏选中跟随视图别名（专辑/艺术家/文件夹/流派归各自分区）；离开歌曲视图释放 A–Z 状态；详情返回来源视图。
 17. 封面派生缓存命中按小时节流刷新 mtime，配额按最近访问而非创建时间淘汰。
 18. 实时 DSP 块链、真峰值限幅器与整型打包/抖动由 Rust 核心（`native/salt-audio/` → `sp/bin/salt_audio.dll`）执行；滤波器状态仍由引擎持有，Python 参考实现保持可执行规范地位（A/B 对照、冷路径逐位一致）；DLL 不可用或异常时无感回退。
+19. 解码与重采样同样有 Rust 进程内快速路径（Symphonia + 多相 Kaiser-sinc）：`_decode` 与 `_reader_loop` 先试原生，不支持/异常/变速/多声道时回退 FFmpeg 子进程；M4A 的 AAC 延迟由编辑列表 `elst` 对齐，Vorbis 中途定位回退 FFmpeg。
 
 ## 后续模块化
 

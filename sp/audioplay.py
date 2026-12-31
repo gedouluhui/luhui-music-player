@@ -700,8 +700,47 @@ class NativeEngine:
         return x
 
     # --------------------------------------------------------------- 解码内核
+    def _rust_decode(self, path: str, *, ss: float, seconds: Optional[float],
+                     rate: int, ch: int) -> Optional[bytes]:
+        """进程内原生解码（Rust/Symphonia）→ float32LE 字节；不支持/失败返回 None。"""
+        try:
+            dec = self._rust.open_decoder(path, float(ss or 0.0), int(rate), int(ch))
+        except Exception:
+            dec = None
+        if dec is None:
+            return None
+        chunks: List[np.ndarray] = []
+        got = 0
+        want = None if seconds is None else max(0, int(round(float(seconds) * int(rate))))
+        try:
+            while want is None or got < want:
+                n = 8192 if want is None else min(8192, want - got)
+                if n <= 0:
+                    break
+                x = dec.read(n)
+                if x is None or len(x) == 0:
+                    break
+                chunks.append(x)
+                got += len(x)
+        except Exception:
+            return None
+        finally:
+            try:
+                dec.close()
+            except Exception:
+                pass
+        if not chunks:
+            return b""
+        arr = np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]
+        return np.ascontiguousarray(arr, dtype="<f4").tobytes()
+
     def _decode(self, path: str, *, ss: float, seconds: Optional[float],
                rate: int, ch: int, speed: float) -> bytes:
+        # 常速 + DLL 可用：原生解码快速路径（预览/预解码下一首头部共用）。
+        if self._rust is not None and abs(float(speed or 1.0) - 1.0) < 1e-6:
+            fast = self._rust_decode(path, ss=ss, seconds=seconds, rate=rate, ch=ch)
+            if fast is not None:
+                return fast
         ff = self.ffmpeg_exe()
         if not ff:
             raise RuntimeError("缺少 ffmpeg（imageio-ffmpeg 未安装）")
@@ -1651,6 +1690,58 @@ class NativeEngine:
     # ------------------------------------------------------------ 读线程
     def _reader_loop(self, path: str, ss: float, rate: int, ch: int, speed: float,
                      gen: int) -> None:
+        # ---- 原生解码快速路径：常速 + Symphonia 支持的格式 ⇒ 进程内解码，不起 ffmpeg
+        if (self._rust is not None and abs(float(speed or 1.0) - 1.0) < 1e-6
+                and not self._stop_evt.is_set() and gen == self._gen):
+            dec = None
+            try:
+                dec = self._rust.open_decoder(path, float(ss or 0.0), int(rate), int(ch))
+            except Exception:
+                dec = None
+            if dec is not None:
+                total = 0
+                blocks = 0
+                read_err: Optional[BaseException] = None
+                try:
+                    with self._lock:
+                        if gen == self._gen:
+                            self._ffmpeg = None
+                    _trace("reader-start", file=os.path.basename(path), ss=ss, rate=rate,
+                           ch=ch, speed=speed, gen=gen, decoder="native")
+                    block = max(1, int(rate * 0.05))
+                    while not self._stop_evt.is_set():
+                        x = dec.read(block)
+                        if x is None or len(x) == 0:
+                            break
+                        total += int(x.size) * 4
+                        blocks += 1
+                        # 独占直通不走 TruePeakLimiter：坏样本在进环之前就必须收口
+                        if not np.all(np.isfinite(x)):
+                            x = np.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+                        if not self._feed(x, gen):
+                            break
+                except BaseException as exc:  # noqa: BLE001 - 记录后在下面分派
+                    read_err = exc
+                finally:
+                    try:
+                        dec.close()
+                    except Exception:
+                        pass
+                stopped = self._stop_evt.is_set() or gen != self._gen
+                if read_err is not None and not stopped:
+                    self._fail_segment(gen, "decode_failed",
+                                       "%s: %s" % (type(read_err).__name__, read_err),
+                                       rc=-1, frames=total)
+                else:
+                    self._mark_eof(gen)
+                _trace("reader-exit", file=os.path.basename(path), ss=ss, gen=gen,
+                       gen_now=self._gen, stop=self._stop_evt.is_set(),
+                       bytes=total, blocks=blocks, eof=self._eof,
+                       ended=self._ended, error=self._error, decoder="native")
+                if _TRACE_ON:
+                    _trace("reader-exit-done", gen=gen, eof=self._eof,
+                           ended=self._ended, err=self._error)
+                return
         err_lines: "collections.deque[str]" = collections.deque(maxlen=40)
         err_th: Optional[threading.Thread] = None
         total = 0

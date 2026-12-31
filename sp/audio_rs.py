@@ -42,6 +42,16 @@ class LimiterStats(ctypes.Structure):
     ]
 
 
+class DecInfo(ctypes.Structure):
+    _fields_ = [
+        ("sample_rate", ctypes.c_uint32),
+        ("channels", ctypes.c_uint32),
+        ("bits", ctypes.c_uint32),
+        ("frames", ctypes.c_uint64),
+        ("duration", ctypes.c_double),
+    ]
+
+
 class DspBlock(ctypes.Structure):
     _fields_ = [
         ("rate", ctypes.c_double),
@@ -109,6 +119,22 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.salt_pack_pcm_f64.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.c_uint64,
                                        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int,
                                        ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t]
+
+    lib.salt_dec_open.restype = ctypes.c_void_p
+    lib.salt_dec_open.argtypes = [ctypes.c_char_p, ctypes.c_double,
+                                  ctypes.c_uint32, ctypes.c_uint32]
+    lib.salt_dec_read.restype = ctypes.c_int
+    lib.salt_dec_read.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float),
+                                  ctypes.c_uint32]
+    lib.salt_dec_info.restype = ctypes.c_int
+    lib.salt_dec_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(DecInfo)]
+    lib.salt_dec_last_error.restype = ctypes.c_char_p
+    lib.salt_dec_last_error.argtypes = [ctypes.c_void_p]
+    lib.salt_dec_free.restype = None
+    lib.salt_dec_free.argtypes = [ctypes.c_void_p]
+
+    lib.salt_probe_file.restype = ctypes.c_int
+    lib.salt_probe_file.argtypes = [ctypes.c_char_p, ctypes.POINTER(DecInfo)]
 
 
 def _load() -> Optional[ctypes.CDLL]:
@@ -347,3 +373,104 @@ def pack_pcm(out, bits: int, container: int, dither: bool) -> Optional[bytes]:
     if rc != dst.size:
         return None
     return dst.tobytes()
+
+
+class NativeDecoder:
+    """进程内原生解码器（Symphonia）流式输出：目标采样率/声道、float32 交织。
+
+    与 FFmpeg 子进程路径的输出语义一致：`read(n)` 返回 (<=n, ch) float32 或 None（EOF）；
+    不支持的格式/容器/多声道/损坏文件在 open 时返回 None，调用方自动回退 FFmpeg。
+    """
+
+    def __init__(self, lib: ctypes.CDLL, handle: int, rate: int, ch: int) -> None:
+        self._lib = lib
+        self._h = handle
+        self.rate = int(rate)
+        self.ch = int(ch)
+        self._closed = False
+
+    def __del__(self):  # pragma: no cover
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            h, self._h = getattr(self, "_h", None), None
+            if h:
+                try:
+                    self._lib.salt_dec_free(h)
+                except Exception:
+                    pass
+
+    def info(self) -> dict:
+        st = DecInfo()
+        rc = self._lib.salt_dec_info(self._h, ctypes.byref(st))
+        if rc != 0:
+            raise RuntimeError("salt_dec_info failed: %d" % rc)
+        return {
+            "sample_rate": int(st.sample_rate),
+            "channels": int(st.channels),
+            "bits": int(st.bits),
+            "frames": int(st.frames),
+            "duration": float(st.duration),
+        }
+
+    def last_error(self) -> str:
+        try:
+            return (self._lib.salt_dec_last_error(self._h) or b"").decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    def read(self, frames: int) -> Optional[np.ndarray]:
+        if self._closed or not self._h:
+            return None
+        frames = int(frames)
+        if frames <= 0:
+            return np.empty((0, self.ch), dtype=np.float32)
+        buf = np.empty((frames, self.ch), dtype=np.float32)
+        rc = self._lib.salt_dec_read(
+            self._h, buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), frames)
+        if rc < 0:
+            raise RuntimeError("salt_dec_read failed (%d): %s" % (rc, self.last_error()))
+        if rc == 0:
+            return None
+        return buf[:rc]
+
+
+def open_decoder(path: str, start_sec: float, rate: int, ch: int) -> Optional[NativeDecoder]:
+    """打开原生解码器；dll 不可用或格式不支持时返回 None（调用方回退 FFmpeg）。"""
+    lib = available()
+    if lib is None:
+        return None
+    try:
+        handle = lib.salt_dec_open(
+            str(path).encode("utf-8"), float(start_sec or 0.0), int(rate), int(ch))
+    except Exception:
+        return None
+    if not handle:
+        return None
+    return NativeDecoder(lib, handle, int(rate), int(ch))
+
+
+def probe_file(path: str) -> Optional[dict]:
+    """读文件头/首包的真实流事实（采样率/声道/位深/时长）；不支持时返回 None。"""
+    lib = available()
+    if lib is None:
+        return None
+    try:
+        st = DecInfo()
+        rc = lib.salt_probe_file(str(path).encode("utf-8"), ctypes.byref(st))
+        if rc != 0:
+            return None
+        return {
+            "sample_rate": int(st.sample_rate),
+            "channels": int(st.channels),
+            "bits": int(st.bits),
+            "frames": int(st.frames),
+            "duration": float(st.duration),
+        }
+    except Exception:
+        return None

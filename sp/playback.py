@@ -101,8 +101,11 @@ def report(body: Dict[str, Any]) -> Dict[str, Any]:
     tid = None
     if tid_raw is not None:
         try:
-            tid = int(tid_raw)
-        except (TypeError, ValueError):
+            parsed = int(tid_raw)
+            # SQLite INTEGER 是 64 位有符号：越界值不能塞进快照，否则后续查库会 OverflowError
+            if 0 < parsed <= (1 << 63) - 1:
+                tid = parsed
+        except (TypeError, ValueError, OverflowError):
             tid = None
     pos = _num(body.get("position"))
     if pos is not None:

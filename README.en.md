@@ -25,6 +25,11 @@ no scraping, no accounts, no DRM.
 - **WASAPI output.** Shared or exclusive; exclusive bypasses the system mixer and can follow the source
   sample rate for bit-perfect output. TPDF dither only when a 24-bit source lands in a 16-bit container.
 - **DSP**: 10-band EQ, ReplayGain, loudness normalisation, balance, fade-in, 0.5–4× speed.
+- **Native decoding & resampling in Rust**: FLAC/WAV/MP3/AAC(M4A)/ALAC/Vorbis are decoded
+  in-process (Symphonia) and converted with a polyphase Kaiser-sinc resampler — first block in
+  ~0.1–0.4 ms and seeks in ~0.6 ms instead of waiting ~28 ms for an FFmpeg process; gapless is
+  sample-accurate (LAME/Xing + MP4 edit lists), and other formats/speed changes still fall back
+  to FFmpeg automatically.
 - **Rust real-time DSP core** (`native/salt-audio/`, zero third-party crates): the EQ chain,
   crossfeed, true-peak look-ahead limiter, integer container packing and TPDF dither run in native
   code on the audio thread (~38 µs per 96 kHz block for the full chain vs ~160 µs in the Python

@@ -2,7 +2,7 @@
 
 ## 播放链
 
-文件 → FFmpeg float32 PCM → Rust 核心 DSP（`salt_dsp_process_block`，纯 Python 参考实现可回退） → PortAudio 共享输出或手写 WASAPI 独占输出。
+文件 → Rust 原生解码（Symphonia：FLAC/WAV/MP3/AAC-M4A/ALAC/Vorbis）+ 多相 sinc 重采样（不可用/不支持时回退 FFmpeg 子进程）→ Rust 核心 DSP（`salt_dsp_process_block`，纯 Python 参考实现可回退）→ PortAudio 共享输出或手写 WASAPI 独占输出。
 
 共享档使用设备混音率；独占档先协商格式，再按协商结果启动解码。EQ 在独占协商后按实际输出率重建。设备选择优先使用持久化 endpoint ID，热插拔后按 ID 重定位，找不到才回退旧索引/系统默认。独占中途失败时，共享回落使用共享端点索引与混音率；率不同则从当前源位置重启解码，并重新启用共享档真峰限幅器。
 
@@ -29,14 +29,16 @@
 
 ## Rust 核心
 
-`native/salt-audio/` 编译为 `sp/bin/salt_audio.dll`（零第三方依赖，C ABI）：
+`native/salt-audio/` 编译为 `sp/bin/salt_audio.dll`（DSP/限幅/打包无外部依赖；解码引入 Symphonia 0.5，MPL-2.0）：
 
 - **块链**：下混余量 → 十段 RBJ 双二阶（DF2T，f64 状态）→ 等功率声像 → 交叉馈电（f32 量化系数与状态，同参考口径）→ ReplayGain → 响度 AGC → 音量 → 跨块淡入 → 限幅/满刻度裁切。滤波器状态仍由引擎持有经指针传入，`configure` 的同曲线同率不重置、播放中不重启淡入等语义原样保留。
 - **限幅器**：完整状态机在 Rust 侧；冷段落（无需压缩）延迟 D 帧后**逐位直通**，分块大小不影响输出；热段落与参考误差 ≤ 1 ULP。
 - **打包**：16 位 / 24-in-32 量化与 TPDF 抖动；不开抖动时与 numpy 路径逐字节一致。
 - **回退**：DLL 缺失、加载失败、参数异常或 `SALTPLAYER_AUDIO_RS=0` 时自动退回 Python 参考实现；`TruePeakLimiter.process` 被替换时块链改走 Python 路径以便诊断插桩生效。
 - **性能**（96 kHz / 480 帧）：整链约 38 µs/块（参考约 160 µs），限幅热信号约 19 µs/块（参考约 485 µs）；热路径缓冲线程内复用，稳态零堆分配。
-- **边界**：设备 IO（共享/独占 WASAPI）与解码（FFmpeg）不在 Rust 核心内；无外部 crate，`cargo test` 直跑 11 条原生单测。
+- **原生解码与重采样**：`src/decode.rs`（Symphonia + `enable_gapless`，M4A 自解析 `elst` 编辑列表）+ `src/resample.rs`（K=128 Kaiser-sinc 多相，L 个相位预计算并逐相位直流归一，按采样率对全局缓存）。实测起播首块 0.1–0.4 ms（ffmpeg 子进程 ~28 ms）、15 s 定位 0.6 ms（ffmpeg ~28 ms）；与 `ffmpeg -ss` 输出逐样本对齐（WAV/FLAC/MP3/AAC-M4A/ALAC 偏差 0 帧，Vorbis 中途定位回退 ffmpeg）。重采样与 aresample 的差异约 −101 dB（仅滚降设计不同）；输出帧数 `round(输入×比率)`，M4A/AAC 严格按编辑列表呈现时长。
+- **文件头探针**：`salt_probe_file` 进程内返回真实采样率/声道/位深/时长，m4a 首播不再启动 ffmpeg 摘要；Symphonia 不支持的编码（E-AC3 等）回退 ffmpeg。
+- **边界**：设备 IO（共享/独占 WASAPI）不在 Rust 核心内；变速（atempo）、多声道下混、Opus/APE/DSD/WMA 等格式仍走 FFmpeg 子进程；`cargo test` 直跑 16 条原生单测。
 
 ## 待真机验收
 

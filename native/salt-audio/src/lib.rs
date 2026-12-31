@@ -12,17 +12,20 @@
 //!   · 数值口径与 Python 参考实现一致：关键位置保留 f32 量化 / 运算顺序，便于 A/B 对照；
 //!   · 所有入口做参数校验，坏指针/坏尺寸返回负错误码而不是崩溃。
 
+mod decode;
 mod dsp;
 mod limiter;
 mod pack;
+mod resample;
 mod rng;
 
+pub use decode::DecInfo;
 pub use dsp::SaltDspBlock;
 pub use limiter::{Limiter, LimiterStats};
 
 use std::os::raw::c_char;
 
-static VERSION: &[u8] = b"1.4.0\0";
+static VERSION: &[u8] = b"1.5.0\0";
 
 /// 返回核心版本字符串（静态存储，调用方不得释放）。
 #[no_mangle]
@@ -141,6 +144,27 @@ pub unsafe extern "C" fn salt_dsp_process_block(
     match dsp::process_block(&mut *cfg, input, output, n, ch as usize) {
         Ok(()) => 0,
         Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------- 流事实探针
+
+/// 读文件头/首包的真实流事实（采样率/声道/位深/时长），进程内完成，替代一次 ffmpeg 启动。
+/// 返回 0 成功；负值失败（格式不支持或文件损坏，调用方回退 ffmpeg 摘要）。
+#[no_mangle]
+pub unsafe extern "C" fn salt_probe_file(path: *const c_char, out: *mut DecInfo) -> i32 {
+    if path.is_null() || out.is_null() {
+        return -1;
+    }
+    let Ok(p) = std::ffi::CStr::from_ptr(path).to_str() else {
+        return -1;
+    };
+    match decode::probe_file(p) {
+        Some(info) => {
+            *out = info;
+            0
+        }
+        None => -1,
     }
 }
 

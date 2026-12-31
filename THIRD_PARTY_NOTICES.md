@@ -32,6 +32,20 @@ LuHui音乐播放器 以 **GNU General Public License v3.0** 发布（见 `LICEN
 | Qt 5 | 5.15.2 | LGPL v3 / GPL v3（The Qt Company） | PyQt5 依赖的 Qt 运行库。 |
 | PyQtWebEngine | 5.15.6 | GPL v3 | 旧外壳内嵌 Chromium 87。 |
 
+## Rust 音频核心（`native/salt-audio/` → `sp/bin/salt_audio.dll`）
+
+DSP、限幅、量化/抖动、重采样与封装代码为本项目原创（GPL-3.0-only），无外部依赖；
+原生解码使用下列 Rust crate（`Cargo.lock` 锁定版本，源码随 crates.io 可获取）：
+
+| 组件 | 版本 | 许可 | 说明 |
+|---|---|---|---|
+| symphonia 及 symphonia-core / format-isomp4 / format-ogg / format-riff / metadata / utils-xiph / codec-aac / codec-alac / codec-pcm / codec-vorbis / bundle-flac / bundle-mp3 | 0.5.5 | MPL-2.0 | 进程内解码（MPL-2.0 与 GPLv3 兼容，文件级 copyleft）。 |
+| encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | 文本编码转换。 |
+| bitflags 1.3.2、core_detect 1.0.0 | — | MIT/Apache-2.0 | 位标志与 CPU 特性探测。 |
+| arrayvec、cfg-if、lazy_static、log、rustversion、scopeguard、simdutf8 | — | MIT OR Apache-2.0 | 通用基础库。 |
+| extended、multiversion_no_op | — | MIT / Apache-2.0 OR MIT | 内部辅助。 |
+| bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | 零拷贝视图。 |
+
 ## 开发工具（可选）
 
 | 组件 | 许可 | 说明 |
