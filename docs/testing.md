@@ -132,6 +132,8 @@ python tools/audit_commercial_licenses.py <便携包目录>
 - 独占空间保护：自检泵测试用前 3 拍 `free_frames()=0` 的假流验证跳过了 3 次取数且环内帧减少量与 `consumed` 严格守恒；`ExclusiveStream.free_frames` 单测覆盖 `buffer-padding` 与下限 0。
 - 频谱与安装/许可：频谱 1 kHz 段高于 60 Hz 段、峰值帽 ≥ 柱高、流消失全零、bands 参数夹取；`.iss` 版本同步、无 `UserChoice` 篡改、卸载不清数据目录、扩展名与图标齐全；`build_installer.ps1` 与 `sign_package.ps1` 参数契约一致；许可审计能识别 mutagen GPL 与 ffmpeg `--enable-gpl` 并给出 `--strict-closed-source` 退出码 2/0。
 
+- **1.7.0 打包产物真机验收补充**：CUE 5 分轨 FLAC 在打包后端真 WASAPI（静音旗标）上从第 2 曲连跳第 3、第 4 曲：交棒墙钟 2.002 s / 3.993 s、结束 5.998 s（理论 2/4/6 s），曲目 ID 序列 `[2,3,4]`、交棒 `ended` 不变真；外部 FLAC 负 ID 播放通过。打包版 WinUI 在独立桌面实测：实例 1 带命令行参数启动直接播放；实例 2 带另一文件启动后 **0.42 s** 以退出码 0 自行退出（trace 为空，未进主窗口双开），实例 1 的 trace 中「外部打开」播放记录增至 2 条（命名管道转发成功）。UI 静音审计 36 张截图与全部无障碍契约通过；1.7.0 许可审计实测阻塞项仅 `mutagen`、gyan GPLv3 ffmpeg 与项目 GPL 授权（SciPy 长许可文本中的 GCC 运行库例外不再误判）。
+
 ## 验收纪律
 
 - 新行为先写失败测试，再实现。

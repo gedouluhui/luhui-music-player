@@ -129,6 +129,23 @@ class TestCommercialLicenseAudit(unittest.TestCase):
         # 只剩项目自身授权决策一项
         self.assertEqual(len(rep["closed_source_blockers"]), 1)
 
+    def test_scipy_style_multiline_body_with_bundled_gpl_note_not_misclassified(self):
+        # SciPy 的 License 字段含 libgfortran「GPL-3.0 WITH GCC-exception」合集正文，但分类器是 BSD
+        spdir = self.stage / "backend/python/Lib/site-packages/scipy-1.17.0.dist-info"
+        spdir.mkdir(parents=True)
+        body = ("Copyright (c) 2001-2002 Enthought, Inc. ...\n"
+                "License: BSD-3-Clause\n"
+                " bundled libgfortran License: GPL-3.0-or-later WITH GCC-exception-3.1 ...\n")
+        (spdir / "METADATA").write_text(
+            "Metadata-Version: 2.1\nName: scipy\nVersion: 1.17.0\nLicense: " + body +
+            "Classifier: License :: OSI Approved :: BSD License\n", encoding="utf-8")
+        rows = self.mod.scan_python_packages(self.stage / "backend/python/Lib/site-packages")
+        sc = [r for r in rows if r["name"] == "scipy"][0]
+        self.assertEqual(sc["category"], "permissive_or_notice", sc)
+        self.assertEqual(sc["license"], "OSI Approved :: BSD License")
+        self.assertEqual(self.mod._classify_lic("GPL-2.0-or-later"), "gpl")
+        self.assertEqual(self.mod._classify_lic("Apache-2.0 OR MIT"), "permissive_or_notice")
+
     def test_strict_cli_exit_code_2_on_blockers_and_0_when_clear(self):
         fake_blocked = {
             "stage": "x", "project_license": "GPL-3.0-only", "python_packages": [], "rust_crates": [],
