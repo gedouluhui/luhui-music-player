@@ -561,7 +561,8 @@ class TestP0LimiterNaN(unittest.TestCase):
         """The exclusive path bypasses the limiter, so reader-loop sanitising is required."""
         import inspect
 
-        src = inspect.getsource(audioplay.NativeEngine._reader_loop)
+        src = (inspect.getsource(audioplay.NativeEngine._reader_loop)
+               + "\n" + inspect.getsource(audioplay.NativeEngine._read_one_track))
         self.assertIn("nan_to_num", src,
                       "reader loop must sanitise float32 PCM before feeding the device")
 

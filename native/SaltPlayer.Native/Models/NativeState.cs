@@ -16,6 +16,8 @@ public sealed class NativeState
     [JsonPropertyName("channels")] public int Channels { get; set; }
     [JsonPropertyName("out_rate")] public int OutRate { get; set; }
     [JsonPropertyName("ended")] public bool Ended { get; set; }
+    [JsonPropertyName("track_id")] public long? TrackId { get; set; }
+    [JsonPropertyName("track_seq")] public long TrackSeq { get; set; }
     [JsonPropertyName("mode")] public string? Mode { get; set; }
     [JsonPropertyName("native_note")] public string? NativeNote { get; set; }
     [JsonPropertyName("speed")] public double Speed { get; set; } = 1;

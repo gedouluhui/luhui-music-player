@@ -392,6 +392,31 @@ public sealed class TrackResponse
     [JsonPropertyName("track")] public Track? Track { get; set; }
 }
 
+public sealed class M3uImportResponse
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("id")] public long Id { get; set; }
+    [JsonPropertyName("name")] public string? Name { get; set; }
+    [JsonPropertyName("matched")] public int Matched { get; set; }
+    [JsonPropertyName("total")] public int Total { get; set; }
+    [JsonPropertyName("unmatched")] public int Unmatched { get; set; }
+    [JsonPropertyName("duplicates")] public int Duplicates { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+public sealed class RgScanStatus
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("running")] public bool Running { get; set; }
+    [JsonPropertyName("total")] public int Total { get; set; }
+    [JsonPropertyName("done")] public int Done { get; set; }
+    [JsonPropertyName("failed")] public int Failed { get; set; }
+    [JsonPropertyName("skipped")] public int Skipped { get; set; }
+    [JsonPropertyName("current")] public string? Current { get; set; }
+    [JsonPropertyName("cancelled")] public bool Cancelled { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
 public sealed class M3uExportResponse
 {
     [JsonPropertyName("ok")] public bool Ok { get; set; }

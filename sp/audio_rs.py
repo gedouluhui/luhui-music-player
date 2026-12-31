@@ -52,6 +52,17 @@ class DecInfo(ctypes.Structure):
     ]
 
 
+class LoudnessStats(ctypes.Structure):
+    _fields_ = [
+        ("lufs", ctypes.c_double),
+        ("true_peak", ctypes.c_double),
+        ("block_ms", ctypes.c_uint32),
+        ("n_blocks", ctypes.c_uint32),
+        ("rate", ctypes.c_uint32),
+        ("channels", ctypes.c_uint32),
+    ]
+
+
 class DspBlock(ctypes.Structure):
     _fields_ = [
         ("rate", ctypes.c_double),
@@ -135,6 +146,9 @@ def _bind(lib: ctypes.CDLL) -> None:
 
     lib.salt_probe_file.restype = ctypes.c_int
     lib.salt_probe_file.argtypes = [ctypes.c_char_p, ctypes.POINTER(DecInfo)]
+    lib.salt_loudness_scan.restype = ctypes.c_int64
+    lib.salt_loudness_scan.argtypes = [ctypes.c_char_p, ctypes.POINTER(LoudnessStats),
+                                      ctypes.POINTER(ctypes.c_double), ctypes.c_size_t]
 
 
 def _load() -> Optional[ctypes.CDLL]:
@@ -472,5 +486,42 @@ def probe_file(path: str) -> Optional[dict]:
             "frames": int(st.frames),
             "duration": float(st.duration),
         }
+    except Exception:
+        return None
+
+
+def loudness_file(path: str, duration_hint: float = 0.0):
+    """EBU R128 响度 + 4× 真峰 + 100ms 块功率序列（进程内 Rust，ctypes 调用期间释放 GIL）。
+
+    返回 {"lufs", "true_peak", "true_peak_db", "rate", "channels", "blocks"(np.ndarray 或 None)}；
+    失败返回 None（调用方回退 ffmpeg ebur128）。
+    """
+    lib = available()
+    if lib is None:
+        return None
+    try:
+        cap = int(max(4000, min(200000, (float(duration_hint or 0.0) + 30.0) * 10.0 + 500.0)))
+        for _ in range(2):
+            st = LoudnessStats()
+            arr = np.empty(cap, dtype=np.float64)
+            rc = int(lib.salt_loudness_scan(
+                str(path).encode("utf-8"), ctypes.byref(st),
+                arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), cap))
+            if rc < 0:
+                return None
+            if rc > cap:
+                cap = rc + 64
+                continue
+            import math as _m
+            tp_lin = float(st.true_peak)
+            return {
+                "lufs": float(st.lufs),
+                "true_peak": tp_lin,
+                "true_peak_db": 20.0 * _m.log10(max(tp_lin, 1e-12)),
+                "rate": int(st.rate),
+                "channels": int(st.channels),
+                "blocks": arr[:rc].copy(),
+            }
+        return None
     except Exception:
         return None

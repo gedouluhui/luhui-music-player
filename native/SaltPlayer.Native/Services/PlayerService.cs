@@ -29,6 +29,10 @@ public sealed class PlayerService
     private bool _shutdown;
     private bool _offlineNotified;
     private bool _gapless = true;
+    private long _trackSeq;
+    private bool _chainSent;
+    private string? _lastEnginePath;
+    private bool _queueNextBusy;
     private double _crossfadeSec;
     private int _nextPreparedGen = -1;
     private int _crossfadeTriggeredGen = -1;
@@ -125,6 +129,7 @@ public sealed class PlayerService
         _gapless = s.Gapless;
         _crossfadeSec = double.IsFinite(s.CrossfadeSec) ? Math.Clamp(s.CrossfadeSec, 0, 20) : 0;
         Raise();
+        if (_gapless) _ = QueueNextChainAsync();
     }
 
     public async Task RestoreAsync(SettingsDto settings, CancellationToken ct = default)
@@ -207,6 +212,10 @@ public sealed class PlayerService
             Position = st.Position > 0 ? st.Position : position;
             Duration = st.Duration > 0 ? st.Duration : (track.Duration ?? 0);
             SetCurrentFlag(true);
+            if (st.TrackSeq > 0) _trackSeq = st.TrackSeq;
+            _lastEnginePath = st.Path;
+            _chainSent = false;
+            _ = QueueNextChainAsync(gen);
             _poll.Interval = TimeSpan.FromMilliseconds(280);
             _poll.Start();
             _saveTick.Start();
@@ -302,6 +311,7 @@ public sealed class PlayerService
                 pos = Position,
             }).ConfigureAwait(true);
             Trace($"seek-resp ok={st.Ok} ignored={st.Ignored ?? "-"} playing={st.Playing} ended={st.Ended} pos={st.Position:F2}");
+            _ = QueueNextChainAsync();
         }
         catch (Exception e)
         {
@@ -324,6 +334,50 @@ public sealed class PlayerService
         if (Index + 1 < Queue.Count) return Index + 1;
         if (PlayMode == "list_loop") return 0;
         return -1;
+    }
+
+    /// <summary>
+    /// 引擎内样本级无缝接龙：把 ResolveNextIndex() 选出的下一首预挂进服务端当前输出流。
+    /// 带 expect_path：若返回时用户已经手动切到别的歌，服务端会忽略这份陈旧请求。
+    /// 不满足条件（关 gapless / 开交叉淡化 / 变速 / 设备率变化 / 队尾停止）时服务端回 fallback，
+    /// 播放自然走原来的 ended→play 路径兜底。
+    /// </summary>
+    private async Task QueueNextChainAsync(int? forGen = null)
+    {
+        if (_queueNextBusy) return;
+        var gen = forGen ?? _playGen;
+        var enabled = _gapless && _crossfadeSec <= 0.001 && Current is not null
+                      && IsPlaying && !IsBusy && gen == _playGen;
+        var nextIdx = -1;
+        if (enabled)
+        {
+            if (PlayMode == "one_loop") nextIdx = Index;
+            else nextIdx = ResolveNextIndex();
+        }
+        var hasNext = nextIdx >= 0 && nextIdx < Queue.Count;
+        if (!hasNext && !_chainSent) return;
+        var tid = hasNext ? Queue[nextIdx].Id : 0L;
+        var expect = _lastEnginePath;
+        _queueNextBusy = true;
+        try
+        {
+            var st = await _api.PostAsync<NativeState>("native", new
+            {
+                action = "queue_next",
+                track_id = tid,
+                expect_path = expect,
+            }).ConfigureAwait(true);
+            if (!string.IsNullOrEmpty(st.Ignored)) return;
+            _chainSent = hasNext && st.Ok;
+        }
+        catch
+        {
+            // 预挂失败不影响正常播放；下一拍轮询会再试或走 ended 兜底。
+        }
+        finally
+        {
+            _queueNextBusy = false;
+        }
     }
 
     private async Task<bool> PrepareNextAsync()
@@ -589,6 +643,37 @@ public sealed class PlayerService
             // 代际变了或正在起播，就把这份陈旧快照作废。
             if (_shutdown || gen != _playGen || IsBusy) return;
             if (HandleNativeError(st)) return;
+            if (!string.IsNullOrEmpty(st.Path)) _lastEnginePath = st.Path;
+            if (st.TrackSeq > 0 && _trackSeq > 0 && st.TrackSeq != _trackSeq)
+            {
+                // 引擎在同一输出流上已无缝切到下一首：只同步曲目索引与界面，绝不调 PlayCurrentAsync。
+                _trackSeq = st.TrackSeq;
+                _chainSent = false;
+                var idx = -1;
+                if (st.TrackId.HasValue)
+                {
+                    for (var i = 0; i < Queue.Count; i++)
+                        if (Queue[i].Id == st.TrackId.Value) { idx = i; break; }
+                }
+                Trace($"gapless-advance seq={st.TrackSeq} tid={st.TrackId} idx={idx}");
+                if (idx >= 0)
+                {
+                    SetCurrentFlag(false);
+                    Index = idx;
+                    Current = Queue[idx];
+                    SetCurrentFlag(true);
+                    Position = Math.Max(0, st.Position);
+                    if (st.Duration > 0) Duration = st.Duration;
+                    IsPlaying = st.Playing;
+                    _endHandled = false;
+                    Raise();
+                    _ = _api.PostAsync("play", new { track_id = Current.Id }).ContinueWith(_ => { });
+                    _ = SaveQueueAsync();
+                    _ = QueueNextChainAsync(gen);
+                }
+                return;
+            }
+            if (_trackSeq == 0 && st.TrackSeq > 0) _trackSeq = st.TrackSeq;
             var decision = NativePlaybackDecision.From(st);
             Trace($"poll playing={st.Playing} ended={st.Ended} pos={st.Position:F2}/{st.Duration:F2} underruns={st.Underruns} mode={st.Mode} note={st.NativeNote ?? "-"}");
             RaiseNotice(st.NativeNote);
@@ -630,6 +715,7 @@ public sealed class PlayerService
             if (_tickCount % 4 == 0)
             {
                 await ReportPlaybackAsync(st).ConfigureAwait(true);
+                if (IsPlaying) _ = QueueNextChainAsync(gen);   // 队列/模式改动后自愈对齐
             }
         }
         catch

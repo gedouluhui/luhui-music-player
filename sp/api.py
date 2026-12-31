@@ -618,6 +618,163 @@ def resolve_audio_device(devices: List[Dict[str, Any]], device_id: Optional[str]
                 devices[0] if devices else None)
 
 
+# ---------------------------------------------------------------- M3U / M3U8 导入
+
+def decode_m3u_bytes(raw: bytes) -> str:
+    """M3U 编码识别：UTF-8(BOM/无 BOM) → UTF-16(BOM) → GB18030 → latin-1 保底。"""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", "replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", "replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gb18030")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1", "replace")
+
+
+def parse_m3u_text(text: str, base_dir: str = "") -> List[Dict[str, Any]]:
+    """解析 M3U/M3U8 为条目列表：{path, dur, artist, title, label}。
+
+    只处理字符串，绝不访问文件系统（安全边界：导入接口不读歌单里列出的文件）。
+    """
+    entries: List[Dict[str, Any]] = []
+    pend_dur = -1.0
+    pend_artist = ""
+    pend_title = ""
+    pend_label = ""
+    has_inf = False
+    for raw_line in (text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            u = line.upper()
+            if u.startswith("#EXTINF:"):
+                body = line[len("#EXTINF:"):]
+                dur_s, sep, label = body.partition(",")
+                try:
+                    pend_dur = float(dur_s.strip())
+                except (TypeError, ValueError):
+                    pend_dur = -1.0
+                if not math.isfinite(pend_dur):
+                    pend_dur = -1.0
+                label = label.strip() if sep else ""
+                pend_label = label
+                if " - " in label:
+                    a, _, t = label.partition(" - ")
+                    pend_artist, pend_title = a.strip(), t.strip()
+                else:
+                    pend_artist, pend_title = "", label
+                has_inf = True
+            continue
+        # 普通媒体行：去引号、file:// URL 解码；HLS 分片/远程 URL 不当本地曲目匹配
+        entry = line.strip('"').strip("'").strip()
+        low = entry.lower()
+        if low.startswith(("http://", "https://", "rtmp://")) or low.endswith(".m3u8") or low.endswith(".m3u"):
+            continue
+        if low.startswith("file://"):
+            rest = urllib.parse.unquote(entry[7:])
+            # Windows file:///C:/Music/a.flac -> /C:/Music/a.flac
+            if os.name == "nt" and len(rest) >= 3 and rest[0] == "/" and rest[2] == ":":
+                rest = rest[1:]
+            entry = rest
+        resolved = entry
+        if base_dir and not os.path.isabs(entry):
+            # 纯字符串拼接；仅用于与曲库 path 做字符串比对，不打开文件
+            resolved = os.path.normpath(os.path.join(base_dir, entry))
+        else:
+            resolved = os.path.normpath(entry)
+        entries.append({
+            "path": resolved,
+            "raw_path": entry,
+            "dur": pend_dur,
+            "artist": pend_artist if has_inf else "",
+            "title": pend_title if has_inf else "",
+            "label": pend_label or os.path.basename(entry),
+        })
+        pend_dur = -1.0
+        pend_artist = pend_title = pend_label = ""
+        has_inf = False
+        if len(entries) >= 100000:
+            break
+    return entries
+
+
+def match_m3u_entries(entries: List[Dict[str, Any]],
+                      tracks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """把解析出的条目匹配到曲库 track_id（去重保序，返回未匹配标签预览）。"""
+    by_path: Dict[str, int] = {}
+    by_base: Dict[str, List[Dict[str, Any]]] = {}
+    by_title: Dict[str, List[Dict[str, Any]]] = {}
+    for t in tracks:
+        tid = int(t["id"])
+        p = str(t.get("path") or "")
+        if p:
+            key = os.path.normcase(os.path.normpath(p))
+            by_path.setdefault(key, tid)
+            bn = os.path.basename(p).lower()
+            by_base.setdefault(bn, []).append(t)
+        title_l = str(t.get("title") or "").strip().lower()
+        if title_l:
+            by_title.setdefault(title_l, []).append(t)
+
+    def _pick_closest(cands: List[Dict[str, Any]], artist: str, dur: float):
+        if not cands:
+            return None
+        artist_l = (artist or "").strip().lower()
+        pool = cands
+        if artist_l:
+            same_a = [t for t in cands
+                      if str(t.get("artist") or "").strip().lower() == artist_l]
+            if same_a:
+                pool = same_a
+        if dur and dur > 0:
+            close = [t for t in pool
+                     if abs(float(t.get("duration") or 0.0) - dur) <= 3.5]
+            if close:
+                pool = close
+            elif len(pool) > 1 and not artist_l:
+                return None   # 同名多版本且时长对不上：宁可算未匹配也不张冠李戴
+        # 唯一或第一个候选
+        return int(pool[0]["id"])
+
+    ids: List[int] = []
+    seen = set()
+    duplicates = 0
+    unmatched: List[str] = []
+    unmatched_count = 0
+    for e in entries:
+        tid = None
+        pkey = os.path.normcase(os.path.normpath(e.get("path") or ""))
+        if pkey and pkey in by_path:
+            tid = by_path[pkey]
+        if tid is None:
+            bn = os.path.basename(str(e.get("path") or "")).lower()
+            tid = _pick_closest(by_base.get(bn, []), e.get("artist") or "", float(e.get("dur") or 0.0))
+        if tid is None and e.get("title"):
+            title_l = str(e.get("title") or "").strip().lower()
+            tid = _pick_closest(by_title.get(title_l, []), e.get("artist") or "",
+                                float(e.get("dur") or 0.0))
+        if tid is None:
+            unmatched_count += 1
+            if len(unmatched) < 30:
+                unmatched.append(str(e.get("label") or e.get("raw_path") or ""))
+            continue
+        if tid in seen:
+            duplicates += 1
+            continue
+        seen.add(tid)
+        ids.append(tid)
+    return {
+        "ids": ids, "matched": len(ids), "duplicates": duplicates,
+        "unmatched": unmatched_count, "unmatched_preview": unmatched,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     # Server 头只能按 latin-1 编码；中文品牌名写进去会让 send_response 直接抛
     # UnicodeEncodeError，连 500 都发不出去。这里固定用 ASCII 产品标识。
@@ -807,6 +964,9 @@ class Handler(BaseHTTPRequestHandler):
     def _get_api(self, path: str, q: Dict[str, str]) -> None:
         if path == "/api/bootstrap":
             return self._json({"ok": True, **self._bootstrap()})
+        if path == "/api/replaygain/scan":
+            from . import loudness as _loudness
+            return self._json({"ok": True, **_loudness.status()})
         if path == "/api/scan":
             return self._json(scanner.state_snapshot())
         if path == "/api/settings":
@@ -1056,6 +1216,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": "需要 id 和新的名字"}, 400)
             db.write("UPDATE libraries SET name = ? WHERE id = ?", (name, int(lid)))
             return self._json({"ok": True})
+        if path == "/api/replaygain/scan":
+            from . import loudness as _loudness
+            raw_ids = body.get("ids")
+            ids = None
+            if raw_ids is not None:
+                if not isinstance(raw_ids, list):
+                    return self._json({"ok": False, "error": "ids 必须是数组"}, 400)
+                try:
+                    ids = [int(x) for x in raw_ids[:100000]]
+                except (TypeError, ValueError, OverflowError):
+                    return self._json({"ok": False, "error": "ids 必须是整数"}, 400)
+            force = body.get("force")
+            force_flag = force if isinstance(force, bool) else False
+            res = _loudness.start_scan(ids=ids, force=force_flag,
+                                       workers=body.get("workers") or 4)
+            return self._json(res, 200 if res.get("ok") else 409)
+        if path == "/api/replaygain/cancel":
+            from . import loudness as _loudness
+            return self._json({"ok": True, **_loudness.cancel_scan()})
         if path == "/api/scan":
             return self._json(scanner.scan_async(
                 body.get("id"),
@@ -1140,6 +1319,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "id": rid, "items": db.list_playlists()})
         if path == "/api/playlists/export":
             return self._json(self._export_m3u(int(body.get("id") or 0)))
+        if path == "/api/playlists/import":
+            return self._json(self._import_m3u(body))
         m = re.match(r"^/api/playlists/(\d+)/add$", path)
         if m:
             ids = [int(x) for x in body.get("track_ids") or ([int(body["track_id"])] if body.get("track_id") else [])]
@@ -1185,9 +1366,37 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         try:
             return self._post_api(parsed.path, self._body())
-        except _PayloadTooLarge:
+        except _PayloadTooLarge as exc:
+            # 关键细节：HTTP/1.1 下如果内核接收缓冲里还有没读的请求体就直接 close()，
+            # Windows 会发 TCP RST，把刚发出的 413 冲掉（客户端看到 10053 连接中止而不是 413）。
+            # 这里在限时内把正文有界排干（最多 32MB，足够覆盖合法超大请求；超出的恶意流量直接断），
+            # 并显式带 Connection: close 让对端干净收尾。
             self.close_connection = True
-            return self._json({"error": "payload too large", "limit": MAX_BODY_BYTES}, 413)
+            try:
+                n_total = int(exc.args[0]) if exc.args else 0
+                left = max(0, min(n_total, 32 * 1024 * 1024))
+                old_to = self.connection.gettimeout()
+                self.connection.settimeout(3.0)
+                reader = getattr(self.rfile, "read1", self.rfile.read)
+                while left > 0:
+                    chunk = reader(min(left, 262144))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                self.connection.settimeout(old_to)
+            except Exception:
+                pass
+            self.send_response(413)
+            body413 = b'{"error": "payload too large"}'
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body413)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(body413)
+            except Exception:
+                pass
+            return
         except BrokenPipeError:
             pass
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -1484,6 +1693,67 @@ class Handler(BaseHTTPRequestHandler):
 
         # 两个形态各自一份缓存：key 不同，切平铺不会把树的结果覆盖掉。
         return _agg("folders|flat", build_flat) if flat else _agg("folders", build_tree)
+
+    def _import_m3u(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """导入 M3U/M3U8：只接收上传内容（content 或 data_b64），只按字符串匹配曲库记录。
+
+        明确不支持「传路径让服务端去读」：避免把歌单导入变成任意文件读取口；
+        相对路径通过字符串 base_dir 还原后再与曲库 path 比对，绝不打开歌单里的文件。
+        """
+        raw_bytes = None
+        if "data_b64" in body:
+            b64 = body.get("data_b64")
+            if not isinstance(b64, str) or len(b64) > 12 * 1024 * 1024:
+                return {"ok": False, "error": "文件内容过大或格式不对"}
+            try:
+                raw_bytes = base64.b64decode(b64, validate=True)
+            except Exception:
+                return {"ok": False, "error": "data_b64 不是合法 base64"}
+        elif "content" in body:
+            c = body.get("content")
+            if not isinstance(c, str):
+                return {"ok": False, "error": "content 必须是字符串"}
+            if len(c.encode("utf-8", "ignore")) > 8 * 1024 * 1024:
+                return {"ok": False, "error": "歌单文件过大（上限 8MB）"}
+            raw_bytes = c.encode("utf-8")
+        else:
+            return {"ok": False, "error": "请提供歌单内容（content 或 data_b64）"}
+        if raw_bytes is None or len(raw_bytes) > 8 * 1024 * 1024:
+            return {"ok": False, "error": "歌单文件过大（上限 8MB）"}
+        text = decode_m3u_bytes(raw_bytes)
+        name_raw = body.get("name")
+        if name_raw is not None and not isinstance(name_raw, str):
+            return {"ok": False, "error": "歌单名称必须是字符串"}
+        name = (name_raw or "导入歌单").strip()
+        name = re.sub(r"\.(m3u8|m3u)$", "", name, flags=re.IGNORECASE).strip()[:80] or "导入歌单"
+        base_dir = body.get("base_dir") if isinstance(body.get("base_dir"), str) else ""
+        entries = parse_m3u_text(text, base_dir=base_dir)
+        if not entries:
+            return {"ok": False, "error": "文件里没有可识别的音频路径条目"}
+        tracks = [dict(r) for r in db.query(
+            "SELECT id, path, title, artist, duration FROM tracks WHERE COALESCE(missing,0)=0")]
+        m = match_m3u_entries(entries, tracks)
+        if not m["ids"]:
+            return {"ok": False, "error": "这些条目都不在当前曲库里（未匹配任何一首）",
+                    "total": len(entries), "unmatched": m["unmatched"],
+                    "unmatched_preview": m["unmatched_preview"]}
+        # 重名歌单自动加 (2)/(3)，不让一次导入因名字撞车失败
+        final_name = name
+        for i in range(2, 500):
+            if db.query_one("SELECT id FROM playlists WHERE name = ?", (final_name,)) is None:
+                break
+            final_name = f"{name[:70]} ({i})"
+        try:
+            pid = db.create_playlist(final_name)
+        except Exception as e:
+            return {"ok": False, "error": "创建歌单失败：" + str(e)}
+        added = db.add_to_playlist(pid, m["ids"])
+        return {
+            "ok": True, "id": pid, "name": final_name,
+            "matched": int(added), "total": len(entries),
+            "unmatched": int(m["unmatched"]), "duplicates": int(m["duplicates"]),
+            "unmatched_preview": m["unmatched_preview"],
+        }
 
     def _export_m3u(self, pid: int) -> Dict[str, Any]:
         """把歌单导成 .m3u8（UTF-8 + BOM，Windows 播放器认得中文曲名）。
@@ -1881,6 +2151,64 @@ class Handler(BaseHTTPRequestHandler):
             rate = int(current.get("rate") or of["rate"]) if current.get("mode") == "exclusive" else of["rate"]
             return eng.prepare_next(track["path"], seconds=seconds, rate=rate,
                                     ch=of["ch"], speed=playback.clamp_rate(s.get("rate")))
+        if action == "queue_next":
+            # 引擎内样本级无缝接龙：只把下一首登记到当前读线程的接龙口，绝不开流/不重启。
+            tid_raw = body.get("track_id") or 0
+            try:
+                tid = int(tid_raw)
+            except (TypeError, ValueError):
+                return {"ok": False, "fallback": "bad_track_id"}
+            cur_st = eng.state() or {}
+            expect_path = body.get("expect_path")
+            if isinstance(expect_path, str) and expect_path:
+                cur_path = str(cur_st.get("path") or "")
+                if not cur_path or not _same_path(expect_path, cur_path):
+                    # 迟到/乱序的旧 queue_next（用户已手动切到别的歌）：原样忽略，绝不动新曲的预挂。
+                    return {"ok": True, "ignored": "track_mismatch"}
+            if tid <= 0:
+                return eng.queue_next("", track_id=0)
+            if not bool(s.get("gapless", True)) or float(s.get("crossfade_sec") or 0.0) > 0:
+                eng.queue_next("", track_id=0)
+                return {"ok": False, "fallback": "disabled"}
+            t = db.get_track(tid)
+            if not t or t.get("missing") or not os.path.isfile(t["path"]):
+                eng.queue_next("", track_id=0)
+                return {"ok": False, "fallback": "track_missing"}
+            of = self._native_out_format()
+            cur_rate = int(cur_st.get("rate") or of["rate"])
+            cur_ch = int(cur_st.get("channels") or of["ch"])
+            sf = self._source_facts(t)
+            ex_info = None
+            if cur_st.get("mode") == "exclusive":
+                ok_ex, _why, neg_rate, info = eng._negotiate_exclusive(
+                    cur_rate, cur_ch, of["device_index"],
+                    int(sf.get("source_bits") or 0), int(sf.get("source_rate") or 0),
+                    int(sf.get("source_ch") or 0),
+                    follow_source=bool(of.get("exclusive_follow_source")))
+                if not ok_ex or int(neg_rate) != cur_rate:
+                    eng.queue_next("", track_id=0)
+                    return {"ok": False, "fallback": "exclusive_format"}
+                ex_info = info
+            peak = None
+            if int(sf.get("source_ch") or 0) > cur_ch:
+                try:
+                    peak = downmix.peak_for(t["path"])   # 只读缓存；没量过就用兜底预留，绝不卡在这里量整轨
+                except Exception:
+                    peak = None
+            tp = float(peak) if peak else 0.0
+            trim = audioplay.downmix_trim_for(cur_ch, int(sf.get("source_ch") or 0), tp or None)
+            basis = ("none" if trim == 1.0 else ("measured" if tp > 0 else "fallback"))
+            rg_db = self._replaygain_db(s, t)
+            return eng.queue_next(
+                t["path"], track_id=tid, duration=float(t.get("duration") or 0.0),
+                rate=cur_rate, ch=cur_ch,
+                source_bits=int(sf.get("source_bits") or 0),
+                source_rate=int(sf.get("source_rate") or 0),
+                source_ch=int(sf.get("source_ch") or 0),
+                source_tp=tp, downmix_trim=trim, downmix_basis=basis,
+                replaygain_db=rg_db,
+                crossfade_sec=float(s.get("crossfade_sec") or 0.0),
+                exclusive_params=ex_info)
         if action == "play":
             tid = int(body.get("track_id") or 0)
             t = db.get_track(tid)
@@ -1918,7 +2246,7 @@ class Handler(BaseHTTPRequestHandler):
                          strict_bit_perfect=bool(s.get("audio_strict_bit_perfect", True)),
                          crossfade_sec=float(s.get("crossfade_sec") or 0.0),
                          use_prefetch=bool(s.get("gapless", True) or s.get("crossfade_sec")),
-                         replaygain_db=rg_db,
+                         replaygain_db=rg_db, track_id=tid,
                          **sf)
             if r.get("ok") is False:
                 # 「点了播放没声音」必须留下一条可查的原因。以前这条错误只回到前端，
@@ -1963,6 +2291,9 @@ class Handler(BaseHTTPRequestHandler):
                 if row is not None:
                     rg = self._replaygain_db(s, dict(row))
             eng.configure(rate=cur_rate, **self._native_dsp(s, rg))
+            if (not bool(s.get("gapless", True))) or float(s.get("crossfade_sec") or 0.0) > 0 \
+                    or abs(float(s.get("rate") or 1.0) - 1.0) > 1e-6:
+                eng.queue_next("", track_id=0)   # 关掉 gapless / 开交叉淡化 / 改倍速：立刻撤掉预挂接龙
             # 同上：configure 改的是 DSP（响度/音量/声像/淡入/均衡曲线），音质面板那行正好要报
             # 这些（响度均衡开、格式、倍速）。带 state 回来，前端就不用为「动了一个开关」再发 GET。
             return {"ok": True, **eng.state()}

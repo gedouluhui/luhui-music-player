@@ -44,6 +44,16 @@ no scraping, no accounts, no DRM.
 - **Details**: resume where you left off, tray + media keys, SMTC, colour from cover art, dark/light theme,
   close-to-tray, four play modes.
 
+## Playback quality extras (1.6.0)
+
+- **Sample-accurate gapless in the native engine**: tracks are chained inside the same output
+  stream and ring buffer at exact sample boundaries — no stream restart, no priming pause, per-track
+  ReplayGain/downmix applied on each side and continuous EQ/limiter state.
+- **ReplayGain 2.0 loudness scanner in Rust** (BS.1770-4 K-weighting, -70 LUFS / -10 LU gating, 4x
+  true peak; ~0.02 LU agreement with ffmpeg ebur128, ~274x realtime on 4 workers) and **M3U/M3U8
+  playlist import** (UTF-8/GB18030 detection, relative paths, `#EXTINF` matching). Gains are stored
+  in the local database — audio files are never modified.
+
 ## Formats
 
 Playable: `.mp3 .flac .m4a .mp4 .aac .wav .ogg .oga .opus .aiff .aif`.

@@ -35,6 +35,8 @@ LuHui 是 Windows 本地音乐播放器。WinUI 3 原生外壳负责界面、队
 17. 封面派生缓存命中按小时节流刷新 mtime，配额按最近访问而非创建时间淘汰。
 18. 实时 DSP 块链、真峰值限幅器与整型打包/抖动由 Rust 核心（`native/salt-audio/` → `sp/bin/salt_audio.dll`）执行；滤波器状态仍由引擎持有，Python 参考实现保持可执行规范地位（A/B 对照、冷路径逐位一致）；DLL 不可用或异常时无感回退。
 19. 解码与重采样同样有 Rust 进程内快速路径（Symphonia + 多相 Kaiser-sinc）：`_decode` 与 `_reader_loop` 先试原生，不支持/异常/变速/多声道时回退 FFmpeg 子进程；M4A 的 AAC 延迟由编辑列表 `elst` 对齐，Vorbis 中途定位回退 FFmpeg。
+20. 跨曲无缝接龙在引擎内完成：单一读线程把下一首 PCM 继续写入当前环形缓冲，帧流边界标记与下一首首个块原子落位，拉流口 `_pull_locked` 按标记分段处理 DSP 并在锁内切换当前曲目身份；控制面只通过 `track_seq` 感知交棒并更新队列索引，不再重发 `play`。
+21. ReplayGain 响度扫描是独立的本地测量任务（Rust 流式测量 + Python 多线程调度与按专辑块合并），结果只写 SQLite ReplayGain 列，不触碰音频文件；M3U 导入只接收上传文本/字节并在字符串层匹配曲库索引，服务端不读取歌单里列出的文件路径。
 
 ## 后续模块化
 

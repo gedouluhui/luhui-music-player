@@ -420,6 +420,17 @@ class NativeEngine:
         self._chunks: collections.deque = collections.deque()
         self._frames_avail = 0
         self._preprocessed_avail = 0
+        # ---- 引擎内样本级无缝接龙（gapless）----
+        # _next_spec：控制面预挂的下一首（同一输出流格式才收）；读线程读到本曲 EOF 时取走。
+        # _markers：帧流边界标记 {at, ...B 的元数据}，at 是「B 首帧在 _chunks 累计流中的位置」。
+        # 标记随 B 的首个非空 PCM 块在 _feed 的同一把锁里落位 ⇒ 标记与 B 之间不会插进任何别的帧。
+        self._next_spec: Optional[Dict[str, Any]] = None
+        self._markers: collections.deque = collections.deque()
+        self._fed_total = 0
+        self._pulled_total = 0
+        self._track_seq = 0
+        self._track_id: Optional[int] = None
+        self._latency_done = False
         self._cond = threading.Condition(self._lock)
         self._max_frames = 96000 * 2 * 2     # ~2s @96k 立体声的背压上限
         # 灌数闸门（_callback 里那段）：seek/起播后环形先是空的，而设备流已经在跑。
@@ -1620,8 +1631,34 @@ class NativeEngine:
                 if self._strict_bit_perfect:
                     self._internal_fade_used = True
                 return out, 0, "priming"
-        filled = self._take_into(out, frames)
+        # 按「曲目边界标记」分段取：同一段 PCM 只属于同一首歌，用这首歌自己的
+        # ReplayGain / 下混预留过 DSP；取到标记那一刻在同一锁块里完成交棒（换曲目身份、
+        # 递增 _track_seq、清段内时钟），紧接着继续取下一首的 PCM —— 回调/独占泵完全
+        # 无感，不换流、不返回 paComplete、不重挂 priming，衔接误差 0 帧。
+        filled = 0
+        while filled < frames:
+            while self._markers and (int(self._markers[0]["at"]) - self._pulled_total) <= 0:
+                self._apply_marker_locked(self._markers.popleft())
+            want = frames - filled
+            if self._markers:
+                rem_cur = int(self._markers[0]["at"]) - self._pulled_total
+                want = min(want, max(0, rem_cur))
+            if want <= 0 or self._frames_avail <= 0:
+                break
+            got = self._take_into(out[filled:filled + want], want)
+            if got <= 0:
+                break
+            self._pulled_total += got
+            already = min(got, self._preprocessed_avail)
+            self._preprocessed_avail -= already
+            if already < got:
+                out[filled + already:filled + got] = self._process_block(
+                    out[filled + already:filled + got])
+            self._consumed += got
+            filled += got
         if filled == 0 and self._eof:
+            while self._markers:
+                self._apply_marker_locked(self._markers.popleft())
             _trace("pull-eof->ended", consumed=self._consumed,
                    base=self._base_pos, avail=self._frames_avail, gen=self._gen)
             self._ended = True
@@ -1633,24 +1670,146 @@ class NativeEngine:
             if self._strict_bit_perfect:
                 self._internal_fade_used = True
             return out, 0, "empty"
-        if self._consumed == 0:
+        if self._consumed == 0 and not self._markers:
             _trace("pull-first-data", frames=filled, gen=self._gen,
                    ended=self._ended)
         if filled < frames:
             if self._strict_bit_perfect:
                 self._internal_fade_used = True  # 不足一拍的尾部由引擎补零
-            # 文件尾的最后一块不是「解码供不上」：ffmpeg 正常读完，给不满一拍是必然。
-            # 以前把这一记也算进 underruns，每播完一首就多一次假丢帧（诊断里最常见
-            # 的那个「1 次」几乎全是它）。
-            if not self._eof:
+            if not self._eof or self._markers:
                 self._underruns += 1
-        already = min(filled, self._preprocessed_avail)
-        self._preprocessed_avail -= already
-        if already < filled:
-            out[already:filled] = self._process_block(out[already:filled])
         self._push_spec(out[:filled])
-        self._consumed += filled
         return out, filled, ("data" if filled == frames else "partial")
+
+    def _apply_marker_locked(self, m: Dict[str, Any]) -> None:
+        """在 self._lock 内完成 A→B 的原子交棒（不碰设备、不清 EQ/限幅状态）。
+
+        EQ 双二阶状态、交叉馈电延时线与限幅器前视状态刻意**连续**跨曲保留——
+        滤波器在边界清状态本身就会制造相位突变；切歌只切逐曲增益与曲目身份。
+        """
+        self._path = m.get("path") or self._path
+        self._track_id = m.get("track_id")
+        self._duration = float(m.get("duration") or 0.0)
+        self._base_pos = 0.0
+        self._consumed = 0
+        self._latency_done = True
+        self._rg_gain_db = float(m.get("rg_db") or 0.0)
+        self._source_bits = int(m.get("source_bits") or 0)
+        self._source_rate = int(m.get("source_rate") or 0)
+        self._source_ch = int(m.get("source_ch") or 0)
+        self._source_tp = float(m.get("source_tp") or 0.0)
+        self._downmix_trim = float(m.get("downmix_trim") or 1.0)
+        self._downmix_basis = str(m.get("downmix_basis") or "none")
+        self._track_seq = int(getattr(self, "_track_seq", 0)) + 1
+        _trace("gapless-handoff", file=os.path.basename(self._path or ""),
+               track_seq=self._track_seq, gen=self._gen, track_id=self._track_id)
+
+    def queue_next(self, path: str = "", *, track_id: Optional[int] = None,
+                   duration: float = 0.0, rate: int = 0, ch: int = 0,
+                   source_bits: int = 0, source_rate: int = 0, source_ch: int = 0,
+                   source_tp: float = 0.0, downmix_trim: float = 1.0,
+                   downmix_basis: str = "none", replaygain_db: float = 0.0,
+                   crossfade_sec: float = 0.0,
+                   exclusive_params: Optional[Dict[str, Any]] = None,
+                   allow_no_stream: bool = False) -> Dict[str, Any]:
+        """预挂「下一首在本条流上无缝接龙」；不满足样本连续条件时如实回 fallback。
+
+        返回 ok=False 时调用方走原来的「播完→ended→play 下一首」路径，永远有兜底。
+        只写一份 _next_spec，真正交给解码器是读线程读到本曲 EOF 时，绝不阻塞音频回调。
+        """
+        with self._lock:
+            if not path or (track_id is not None and int(track_id) == 0):
+                self._next_spec = None
+                return {"ok": True, "cleared": True}
+            if not self._path or self._ended:
+                return {"ok": False, "fallback": "not_playing"}
+            # 注：不能因 _eof=True 拒绝——进程内解码几秒就能读完整首小歌（环里还有数秒未播），
+            # _eof 只代表「当前文件解码到头」，不代表「耳朵已经听完」。
+            if float(crossfade_sec or 0.0) > 0:
+                self._next_spec = None
+                return {"ok": False, "fallback": "crossfade"}
+            if abs(float(self._speed or 1.0) - 1.0) > 1e-6 or abs(float(self._atempo or 1.0) - 1.0) > 1e-6:
+                self._next_spec = None
+                return {"ok": False, "fallback": "speed"}
+            r = int(rate or self._rate)
+            c = int(ch or self._ch)
+            if r != int(self._rate) or c != int(self._ch):
+                self._next_spec = None
+                return {"ok": False, "fallback": "format_mismatch"}
+            if not allow_no_stream:
+                if self._mode == "shared":
+                    st = self._stream
+                    if st is None:
+                        return {"ok": False, "fallback": "no_stream"}
+                    try:
+                        if not bool(st.is_active()):
+                            return {"ok": False, "fallback": "stream_inactive"}
+                    except Exception:
+                        return {"ok": False, "fallback": "stream_inactive"}
+                elif self._mode == "exclusive":
+                    if not exclusive_params or not self._ex_params:
+                        return {"ok": False, "fallback": "exclusive_params"}
+                    with self._ex_lock:
+                        cur_p = dict(self._ex_params or {})
+                    if any(cur_p.get(k) != exclusive_params.get(k)
+                           for k in self._EX_REUSE_KEYS):
+                        return {"ok": False, "fallback": "exclusive_format"}
+            self._next_spec = {
+                "prev_path": self._path,
+                "path": str(path),
+                "track_id": (int(track_id) if track_id is not None else None),
+                "duration": float(duration or 0.0),
+                "rg_db": float(max(-24.0, min(24.0, float(replaygain_db or 0.0)))),
+                "source_bits": int(source_bits or 0),
+                "source_rate": int(source_rate or 0),
+                "source_ch": int(source_ch or 0),
+                "source_tp": float(source_tp or 0.0),
+                "downmix_trim": float(downmix_trim if downmix_trim is not None else 1.0),
+                "downmix_basis": str(downmix_basis and "none" or "none"),
+            }
+            return {"ok": True, "track_seq": int(self._track_seq),
+                    "path": self._path, "queued_path": str(path)}
+
+    def _await_next_spec(self, gen: int, cur_path: str,
+                         max_wait_s: float = 0.35, min_buf_s: float = 0.4) -> Optional[Dict[str, Any]]:
+        """本曲解码到 EOF 后、落 _mark_eof 之前的「下一首预挂认领窗口」。
+
+        为什么非有不可：Rust 原生解码一首 2.5 s 的 FLAC 只要几毫秒，而环容量在 96 kHz 下
+        有约 4 秒——整首歌会在「前端起播响应还没走完 HTTP 来回」之前就解码完。如果一读完
+        文件立刻 _mark_eof，所有短于环容量的歌都永远接不上龙。
+        窗口严格受两条闸保护：
+          · 环里未播余量 > min_buf_s（0.4 s）才等——快见底了绝不多等一拍去冒险；
+          · 最长 max_wait_s（0.35 s）——控制面不给预挂就照常 _mark_eof 收尾，绝不死等。
+        """
+        t0 = time.monotonic()
+        while not self._stop_evt.is_set() and gen == self._gen:
+            nxt = self._claim_next_spec(gen, cur_path)
+            if nxt is not None:
+                return nxt
+            with self._lock:
+                rem_s = self._frames_avail / float(max(1, int(self._rate)))
+                ended_now = self._ended or self._paused
+            if rem_s <= min_buf_s or ended_now:
+                break
+            if time.monotonic() - t0 >= max_wait_s:
+                break
+            time.sleep(0.005)
+        return None
+
+    def _claim_next_spec(self, gen: int, cur_path: str) -> Optional[Dict[str, Any]]:
+        """读线程在本曲解码到 EOF 时取走预挂的下一首（同一把 _cond 锁保证与 _feed 有序）。"""
+        with self._cond:
+            if gen != self._gen or self._stop_evt.is_set():
+                return None
+            spec = self._next_spec
+            if not spec:
+                return None
+            prev = spec.get("prev_path")
+            if prev and prev != cur_path:
+                self._next_spec = None
+                return None
+            self._next_spec = None
+            return spec
 
     def _callback(self, indata, frames, time_info, status):  # noqa: ARG002
         # 共享档的唯一取数口就是 _pull_locked（判据不再有两份）。
@@ -1690,6 +1849,50 @@ class NativeEngine:
     # ------------------------------------------------------------ 读线程
     def _reader_loop(self, path: str, ss: float, rate: int, ch: int, speed: float,
                      gen: int) -> None:
+        """单写者读线程驱动器：本曲 EOF 时若预挂了下一首，直接把下一首接进同一个环形。
+
+        不换 _gen、不停设备、不重挂 priming；两首边界由随 B 首块原子落位的 marker 钉死。
+        没有接龙时第一次 EOF 就调 _mark_eof(gen)，行为与旧版一致。
+        """
+        cur_path, cur_ss = path, ss
+        marker = None
+        is_first = True
+        while True:
+            status, _placed = self._read_one_track(
+                cur_path, cur_ss, rate, ch, speed, gen,
+                is_first=is_first, marker_meta=marker)
+            if status == "stopped" or self._stop_evt.is_set() or gen != self._gen:
+                return
+            if status == "error":
+                # 首曲错误已由 _fail_segment 结算（保持原语义）；接龙段打不开/中途损坏时，
+                # 已落标记的 B 尾部 PCM 和仍在环里的 A 尾巴都必须照常播完再收口，绝不能
+                # 既不 _mark_eof 也不 _fail_segment 地让线程默默消失（那会无限 empty）。
+                if is_first:
+                    return
+                self._mark_eof(gen)
+                return
+            nxt = self._claim_next_spec(gen, cur_path)
+            if nxt is None:
+                nxt = self._await_next_spec(gen, cur_path)
+            if nxt is None:
+                self._mark_eof(gen)
+                return
+            _trace("gapless-reader-chain", file=os.path.basename(str(nxt.get("path") or "")),
+                   gen=gen, avail=self._frames_avail)
+            is_first = False
+            cur_path, cur_ss = str(nxt["path"]), 0.0
+            marker = nxt
+
+    def _read_one_track(self, path: str, ss: float, rate: int, ch: int, speed: float,
+                        gen: int, *, is_first: bool = True,
+                        marker_meta: Optional[Dict[str, Any]] = None):
+        """解码一首到 EOF，返回 (status, marker_placed)，status ∈ {'eof','stopped','error'}。
+
+        本曲自身解码错误在 is_first=True 时走原 _fail_segment；接龙段的错误不掐断还在
+        环里没播的上一首尾巴，记 trace 后回 'eof' 由驱动器正常 _mark_eof 收尾。
+        """
+        pending_marker = marker_meta
+        placed = False
         # ---- 原生解码快速路径：常速 + Symphonia 支持的格式 ⇒ 进程内解码，不起 ffmpeg
         if (self._rust is not None and abs(float(speed or 1.0) - 1.0) < 1e-6
                 and not self._stop_evt.is_set() and gen == self._gen):
@@ -1718,8 +1921,11 @@ class NativeEngine:
                         # 独占直通不走 TruePeakLimiter：坏样本在进环之前就必须收口
                         if not np.all(np.isfinite(x)):
                             x = np.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
-                        if not self._feed(x, gen):
+                        if not self._feed(x, gen, _marker=pending_marker):
                             break
+                        if pending_marker is not None:
+                            placed = True
+                            pending_marker = None
                 except BaseException as exc:  # noqa: BLE001 - 记录后在下面分派
                     read_err = exc
                 finally:
@@ -1729,11 +1935,18 @@ class NativeEngine:
                         pass
                 stopped = self._stop_evt.is_set() or gen != self._gen
                 if read_err is not None and not stopped:
-                    self._fail_segment(gen, "decode_failed",
-                                       "%s: %s" % (type(read_err).__name__, read_err),
-                                       rc=-1, frames=total)
+                    if is_first:
+                        self._fail_segment(gen, "decode_failed",
+                                           "%s: %s" % (type(read_err).__name__, read_err),
+                                           rc=-1, frames=total)
+                    else:
+                        _trace("chain-read-error", file=os.path.basename(path),
+                               err="%s: %s" % (type(read_err).__name__, read_err))
+                    status = "error"
+                elif stopped:
+                    status = "stopped"
                 else:
-                    self._mark_eof(gen)
+                    status = "eof"
                 _trace("reader-exit", file=os.path.basename(path), ss=ss, gen=gen,
                        gen_now=self._gen, stop=self._stop_evt.is_set(),
                        bytes=total, blocks=blocks, eof=self._eof,
@@ -1741,7 +1954,7 @@ class NativeEngine:
                 if _TRACE_ON:
                     _trace("reader-exit-done", gen=gen, eof=self._eof,
                            ended=self._ended, err=self._error)
-                return
+                return status, placed
         err_lines: "collections.deque[str]" = collections.deque(maxlen=40)
         err_th: Optional[threading.Thread] = None
         total = 0
@@ -1771,9 +1984,10 @@ class NativeEngine:
             # Popen / ffmpeg_exe 失败时这根线程直接死掉；不补这一段，引擎会永远
             # 「在播但没数」。错的不是用户点了暂停：置 error、不置 ended（见 _fail_segment）。
             _trace("reader-SPAWN-FAIL", gen=gen, err="%s: %s" % (type(e).__name__, e))
-            self._fail_segment(gen, "decoder_unavailable",
-                               "%s: %s" % (type(e).__name__, e))
-            return
+            if is_first:
+                self._fail_segment(gen, "decoder_unavailable",
+                                   "%s: %s" % (type(e).__name__, e))
+            return "error", False
         err_pipe = getattr(proc, "stderr", None)
         if err_pipe is not None:
             def _drain_err(pipe) -> None:
@@ -1790,6 +2004,7 @@ class NativeEngine:
         with self._lock:
             if gen == self._gen:
                 self._ffmpeg = proc
+        final_status = "eof"
         frame_bytes = ch * 4
         block = max(1, int(rate * 0.05))            # 50ms 一块
         read_bytes = block * frame_bytes
@@ -1809,8 +2024,11 @@ class NativeEngine:
                 # 两档用同一条净化判据：坏样本→静音、Inf→满幅。
                 if not np.all(np.isfinite(x)):
                     x = np.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
-                if not self._feed(x, gen):
+                if not self._feed(x, gen, _marker=pending_marker):
                     break
+                if pending_marker is not None:
+                    placed = True
+                    pending_marker = None
         finally:
             try:
                 proc.stdout.close()
@@ -1854,18 +2072,28 @@ class NativeEngine:
                 pass
             if not stopped and not killed_by_us and rc not in (0, None):
                 # 解码进程自己死了（坏文件/编码不支持/中途崩溃）。这是错误，不是播完。
-                self._fail_segment(gen, "decode_failed",
-                                   tail if tail != "-" else ("ffmpeg exited %s" % rc),
-                                   rc=rc, frames=total)
+                if is_first:
+                    self._fail_segment(gen, "decode_failed",
+                                       tail if tail != "-" else ("ffmpeg exited %s" % rc),
+                                       rc=rc, frames=total)
+                else:
+                    _trace("chain-decode-failed", file=os.path.basename(path),
+                           rc=rc, tail=tail)
+                final_status = "error"
+            elif stopped:
+                final_status = "stopped"
             else:
-                self._mark_eof(gen)
+                final_status = "eof"
             if _TRACE_ON:
                 _trace("reader-exit", file=os.path.basename(path), ss=ss, gen=gen,
                        gen_now=self._gen, stop=self._stop_evt.is_set(),
                        rc=rc, bytes=total, blocks=blocks, eof=self._eof,
                        ended=self._ended, error=self._error, ffmpeg=tail)
+        return final_status, bool(placed)
 
-    def _feed(self, x: np.ndarray, gen: int) -> bool:
+
+    def _feed(self, x: np.ndarray, gen: int,
+              _marker: Optional[Dict[str, Any]] = None) -> bool:
         """把一块解码结果放进环形；返回 False＝「本线程已经过期，该退场了」。
 
         代际门的第二道牙（第一道是 _mark_eof）：控制面已经串行（play/seek 一把锁），
@@ -1892,8 +2120,15 @@ class NativeEngine:
                     return False
             if self._stop_evt.is_set() or gen != self._gen:
                 return False
+            if _marker is not None:
+                # 边界标记与下一首首个非空块在同一把 _cond 锁里落位：标记的 at 精确等于
+                # 当前累计喂入帧数，后面紧跟的就是下一首第一帧，中间插不进任何别的样本。
+                m = dict(_marker)
+                m["at"] = int(self._fed_total)
+                self._markers.append(m)
             self._chunks.append(x)
             self._frames_avail += x.shape[0]
+            self._fed_total += int(x.shape[0])
             return True
 
     def _mark_eof(self, gen: int) -> None:
@@ -1921,6 +2156,7 @@ class NativeEngine:
                 z = np.zeros((self._lim.D, self._ch), np.float32)
                 self._chunks.append(z)
                 self._frames_avail += z.shape[0]
+                self._fed_total += int(z.shape[0])
             self._eof = True
             _trace("mark-eof-ACCEPT", gen=gen, avail=self._frames_avail,
                    lim=self._lim_on, paused=self._paused, ended=self._ended)
@@ -2106,7 +2342,8 @@ class NativeEngine:
              source_bits: int = 0, source_rate: int = 0,
              source_ch: int = 0, source_peak: Optional[float] = None,
              strict_bit_perfect: bool = False, crossfade_sec: float = 0.0,
-             use_prefetch: bool = True, replaygain_db: Optional[float] = None) -> Dict[str, Any]:
+             use_prefetch: bool = True, replaygain_db: Optional[float] = None,
+             track_id: Optional[int] = None) -> Dict[str, Any]:
         note = ""
         pos = float(pos or 0.0)
         if not math.isfinite(pos) or pos < 0.0:
@@ -2205,6 +2442,14 @@ class NativeEngine:
             self._consumed = 0
             self._chunks.clear(); self._frames_avail = 0
             self._preprocessed_avail = 0
+            self._markers.clear()
+            self._fed_total = 0; self._pulled_total = 0
+            self._latency_done = False
+            self._next_spec = None; self._markers.clear()
+            self._fed_total = 0; self._pulled_total = 0
+            self._latency_done = False
+            self._track_id = int(track_id) if track_id is not None else None
+            self._track_seq = int(getattr(self, "_track_seq", 0)) + 1
             self._stop_evt.clear(); self._ended = False
             self._paused = False
             self._eof = False
@@ -2281,6 +2526,7 @@ class NativeEngine:
                     self._internal_fade_used = True
                 self._chunks.append(prefill)
                 self._frames_avail = int(len(prefill))
+                self._fed_total += int(len(prefill))
             self._native_note = note
             # 闸门与「清环形」同一个锁块：分开挂就是 gate.1.txt 量到的那 4 拍/43ms。
             prime_frames = self._arm_priming()
@@ -2522,6 +2768,7 @@ class NativeEngine:
             # 半路停下时还挂着的「切歌过桥」作废：这一次不是换曲，尾巴由泵退出前的
             # _drain_fadeout 收（它读 _last_out，不受这个标志影响）。
             self._switch_fade = False
+            self._next_spec = None; self._markers.clear()
             # 代际一并作废：join 只等 1 秒，等不到的旧线程随后进 finally 补那记 EOF 时
             # 号已经对不上，不会把「停掉之后下一次 play」的空队列判成播完（同 _mark_eof）。
             self._gen += 1
@@ -2601,7 +2848,7 @@ class NativeEngine:
         # 是延迟线填出来的零，不是源内容。不扣掉就会在片尾报出 duration+5ms 的位置
         # （耳朵在放最后一段，进度条先跳过头）；seek 后也会让整首进度提前 5ms。
         # 只扣「设备真正消耗过」的那部分，暂停时 consumed 不涨，画面不会被拉回去。
-        latency = latency_frames(self._rate) if self._lim_on else 0
+        latency = 0 if self._latency_done else (latency_frames(self._rate) if self._lim_on else 0)
         elapsed = max(0, self._consumed - latency)
         return self._base_pos + (elapsed / max(1, self._rate)) * (self._atempo or 1.0)
 
@@ -2727,7 +2974,7 @@ class NativeEngine:
             # 顺序有讲究：先把 ended 结算完再算 playing。反过来写的话，「刚播完」那第一拍会
             # 同时报 playing=True 和 ended=True —— 前端 nativePollTick 的跳曲边沿认的是
             # 「playing 由真转假 且 ended」，于是那一次轮询什么都不会发生，得等下一拍才跳。
-            eof_empty = self._eof and self._frames_avail == 0
+            eof_empty = self._eof and self._frames_avail == 0 and not self._markers
             # state() 是只读展示口：EOF 的生命周期只能由 _pull_locked() 在设备
             # 回调/独占泵里结算。若这里抢先写 _ended，下一拍会变成 idle，泵的
             # EOF 宽限与释放分支就永远看不到 kind=='eof'。
@@ -2736,6 +2983,8 @@ class NativeEngine:
             return {
                 "ok": True, "engine": "native",
                 "path": self._path, "playing": playing,
+                "track_id": self._track_id, "track_seq": int(self._track_seq),
+                "queued_next_path": (self._next_spec or {}).get("path"),
                 "position": self._pos_src_locked(),
                 "duration": self._duration, "rate": self._rate, "channels": self._ch,
                 # 设备/宿主 API 错配是「界面在播、耳朵没声」最常见的成因，所以把**真正

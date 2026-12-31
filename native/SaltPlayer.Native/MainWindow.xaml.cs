@@ -3112,6 +3112,40 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { ShowToast("操作失败：" + ex.Message); }
     }
 
+    private async void PlaylistImport_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_ready || _api is null) return;
+        try
+        {
+            var picker = new Windows.Storage.Pickers.FileOpenPicker();
+            picker.FileTypeFilter.Add(".m3u8");
+            picker.FileTypeFilter.Add(".m3u");
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+            var file = await picker.PickSingleFileAsync();
+            if (file is null) return;
+            ShowToast($"正在导入「{file.DisplayName}」…");
+            // 安全口径与歌词挂载一致：WinUI 自己读字节上传，不把任意文件路径交给服务端去读。
+            var raw = await System.IO.File.ReadAllBytesAsync(file.Path);
+            var baseDir = System.IO.Path.GetDirectoryName(file.Path) ?? "";
+            var r = await _api.PostAsync<M3uImportResponse>("playlists/import", new
+            {
+                data_b64 = Convert.ToBase64String(raw),
+                name = file.Name,
+                base_dir = baseDir,
+            });
+            if (!r.Ok)
+            {
+                ShowToast(r.Error ?? "导入失败");
+                return;
+            }
+            await RefreshPlaylistsAsync();
+            ShowToast($"已导入「{r.Name}」：{r.Matched} 首" +
+                      (r.Unmatched > 0 ? $"，{r.Unmatched} 首未在当前曲库中找到" : "") +
+                      (r.Duplicates > 0 ? $"（{r.Duplicates} 条重复已合并）" : ""));
+        }
+        catch (Exception ex) { ShowToast("导入失败：" + ex.Message); }
+    }
+
     private async void PlaylistAdd_Click(object sender, RoutedEventArgs e)
     {
         if (!_ready) return;
@@ -4853,6 +4887,84 @@ public sealed partial class MainWindow : Window
         if (_settingsPopulating) return;
         SetReplayGainPreampText.Text = $"{e.NewValue:0.0} dB";
         QueueSave("replaygain_preamp", e.NewValue, configure: true);
+    }
+
+    private DispatcherTimer? _rgScanTimer;
+    private bool _rgScanPolling;
+
+    private async void SetReplayGainScan_Click(object sender, RoutedEventArgs e)
+    {
+        if (_api is null || SetReplayGainScanBtn is null) return;
+        try
+        {
+            var st = await _api.PostAsync<RgScanStatus>("replaygain/scan", new { force = false, workers = 4 });
+            if (!st.Ok)
+            {
+                ShowToast(st.Error ?? "无法启动响度分析");
+                if (st.Running) StartRgScanTimer();
+                return;
+            }
+            StartRgScanTimer();
+            SetReplayGainScanText.Text = $"正在分析响度… 0/{st.Total}";
+            SetReplayGainScanBtn.Content = "分析中…";
+            SetReplayGainScanBtn.IsEnabled = false;
+            SetReplayGainScanCancel.Visibility = Visibility.Visible;
+        }
+        catch (Exception ex) { ShowToast("响度分析启动失败：" + ex.Message); }
+    }
+
+    private async void SetReplayGainScanCancel_Click(object sender, RoutedEventArgs e)
+    {
+        if (_api is null) return;
+        try { await _api.PostAsync<RgScanStatus>("replaygain/cancel", new { }); } catch { }
+        SetReplayGainScanText.Text = "正在停止响度分析…";
+    }
+
+    private void StartRgScanTimer()
+    {
+        if (_rgScanTimer is null)
+        {
+            _rgScanTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _rgScanTimer.Tick += async (_, _) => await PollRgScanTickAsync();
+        }
+        _rgScanTimer.Start();
+    }
+
+    private async Task PollRgScanTickAsync()
+    {
+        if (_rgScanPolling || _api is null || SetReplayGainScanText is null) return;
+        _rgScanPolling = true;
+        try
+        {
+            var st = await _api.GetAsync<RgScanStatus>("replaygain/scan");
+            if (st.Running)
+            {
+                SetReplayGainScanText.Text = st.Total > 0
+                    ? $"正在分析响度：{st.Done}/{st.Total} 首 · {st.Current}"
+                    : "正在分析响度…";
+                return;
+            }
+            _rgScanTimer?.Stop();
+            SetReplayGainScanBtn.Content = "开始分析";
+            SetReplayGainScanBtn.IsEnabled = true;
+            SetReplayGainScanCancel.Visibility = Visibility.Collapsed;
+            SetReplayGainScanText.Text = st.Cancelled
+                ? $"已取消（本次完成 {st.Done} 首）"
+                : $"上次分析完成：成功 {st.Done} 首，跳过 {st.Skipped}，失败 {st.Failed}";
+            if (!st.Cancelled && st.Done > 0 && string.Equals(ComboTag(SetReplayGain), "off", StringComparison.Ordinal))
+            {
+                // 首次分析完自动开启「曲轨」模式，让刚算出的增益立刻听得见（用户可在上方下拉随时改/关）。
+                SelectByTag(SetReplayGain, "track");
+                QueueSave("replaygain_mode", "track", configure: true);
+                ShowToast("已写入响度增益并开启 ReplayGain（曲轨）");
+            }
+            else if (st.Done > 0)
+            {
+                ShowToast($"响度分析完成：已更新 {st.Done} 首增益");
+            }
+        }
+        catch { }
+        finally { _rgScanPolling = false; }
     }
 
     private void SetStrictBitPerfect_Toggled(object sender, RoutedEventArgs e)

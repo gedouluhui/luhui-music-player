@@ -85,5 +85,39 @@ class TestPostValidation(unittest.TestCase):
         playback.reset()
 
 
+class TestOversizeBodyHttp(unittest.TestCase):
+    """超 4MB 的请求体必须拿到干净的 413 HTTP 响应，而不是被 TCP RST 打断（10053）。"""
+
+    def test_oversize_bodies_receive_413_not_connection_reset(self):
+        import json
+        import os
+        import tempfile
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"SALTPLAYER_DATA": tmp}):
+                srv = api.Server()
+                srv.start()
+                base = f"http://127.0.0.1:{srv.port}"
+                tok = srv.api_token
+                try:
+                    for size in (api.MAX_BODY_BYTES + 128, 9 * 1024 * 1024):
+                        payload = b'{"settings":{"volume":0.5},"pad":"' + b"a" * size + b'"}'
+                        rq = urllib.request.Request(
+                            base + "/api/settings", data=payload,
+                            headers={"X-Salt-Token": tok, "Content-Type": "application/json"},
+                            method="POST")
+                        try:
+                            with urllib.request.urlopen(rq, timeout=10) as resp:
+                                code = resp.status
+                        except urllib.error.HTTPError as e:
+                            code = e.code
+                            e.read()
+                        self.assertEqual(code, 413, f"size={size} got status {code}")
+                finally:
+                    srv.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

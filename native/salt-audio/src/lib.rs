@@ -14,6 +14,7 @@
 
 mod decode;
 mod dsp;
+mod loudness;
 mod limiter;
 mod pack;
 mod resample;
@@ -21,11 +22,12 @@ mod rng;
 
 pub use decode::DecInfo;
 pub use dsp::SaltDspBlock;
+pub use loudness::LoudnessStats;
 pub use limiter::{Limiter, LimiterStats};
 
 use std::os::raw::c_char;
 
-static VERSION: &[u8] = b"1.5.0\0";
+static VERSION: &[u8] = b"1.6.0\0";
 
 /// 返回核心版本字符串（静态存储，调用方不得释放）。
 #[no_mangle]
@@ -144,6 +146,36 @@ pub unsafe extern "C" fn salt_dsp_process_block(
     match dsp::process_block(&mut *cfg, input, output, n, ch as usize) {
         Ok(()) => 0,
         Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------- 响度 / 真峰扫描
+
+/// EBU R128 响度 + 4× 过采样真峰 + 100ms 块功率序列。
+/// 返回块数（>=0）；失败返回 -1。out_blocks 非空时最多写入 max_blocks 个块功率。
+#[no_mangle]
+pub unsafe extern "C" fn salt_loudness_scan(
+    path: *const std::os::raw::c_char,
+    out: *mut LoudnessStats,
+    out_blocks: *mut f64,
+    max_blocks: usize,
+) -> isize {
+    if path.is_null() || out.is_null() {
+        return -1;
+    }
+    let Ok(p) = std::ffi::CStr::from_ptr(path).to_str() else {
+        return -1;
+    };
+    match loudness::measure_file(p) {
+        Ok((st, blocks)) => {
+            *out = st;
+            if !out_blocks.is_null() && max_blocks > 0 {
+                let n = blocks.len().min(max_blocks);
+                std::ptr::copy_nonoverlapping(blocks.as_ptr(), out_blocks, n);
+            }
+            blocks.len() as isize
+        }
+        Err(_) => -1,
     }
 }
 

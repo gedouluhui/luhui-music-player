@@ -40,6 +40,12 @@
 - **文件头探针**：`salt_probe_file` 进程内返回真实采样率/声道/位深/时长，m4a 首播不再启动 ffmpeg 摘要；Symphonia 不支持的编码（E-AC3 等）回退 ffmpeg。
 - **边界**：设备 IO（共享/独占 WASAPI）不在 Rust 核心内；变速（atempo）、多声道下混、Opus/APE/DSD/WMA 等格式仍走 FFmpeg 子进程；`cargo test` 直跑 16 条原生单测。
 
+## 无缝接龙与响度分析（1.6.0）
+
+- **样本级无缝接龙**：`queue_next` 只登记预挂；读线程到本曲 EOF 时认领下一首并继续向同一个 `_chunks` 喂数据；边界标记与 B 首个非空块在 `_feed` 的同一把 `_cond` 锁中落位（`at = _fed_total`）。` _pull_locked` 按标记切分小段分别过 `_process_block`（各自曲目的 ReplayGain/下混预留生效），过界时在锁内原子更新 `path`/`track_id`/`duration`，`track_seq` 加一，不碰设备流、不返回 `paComplete`、不进入 `'eof'`。EQ、交叉馈电与限幅器状态连续跨曲保留，限幅器延迟 D 只在整条流起点补偿一次、尾补零只在最终 EOF 补一次。
+- **认领窗口**：读线程读到文件尾后，若环内剩余未播缓冲 > 0.4 s，最多等 0.35 s 让迟到的 `queue_next` 到达（解决 Rust 几毫秒解码完整首短歌导致的竞态）；窗口退出才 `_mark_eof`。
+- **ReplayGain 2.0 响度扫描**：`src/loudness.rs` 实现 K 加权与两级门控（−70 LUFS 绝对门、−10 LU 相对门，400 ms 块 75% 重叠）以及 4× 过采样真峰；`sp/loudness.py` 多线程并发扫描并按连续专辑段合并块功率算精确专辑响度，以 −18 LUFS 参考值折算增益写入 `replaygain_track_gain/peak` 与 `replaygain_album_gain/peak`，不修改原文件标签；已有标签走 `_replaygain_db`（含 preamp、正增益峰值上限 0.98 倍与 ±24 dB 限幅）。
+
 ## 待真机验收
 
 - 44.1/48/96/192 kHz × 16/24 bit × 共享/独占。

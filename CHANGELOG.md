@@ -2,6 +2,44 @@
 
 所有显著变更记录在此。版本遵循 SemVer。
 
+## [1.6.0] - 2027-01-01
+
+### 引擎内样本级无缝接龙（真 gapless）
+
+- 此前 `gapless=True` 只做「预解码下一首头部」：曲尾 `_pull_locked` 结算 `_ended=True`（共享档回调随之返回 `paComplete` 停掉 PortAudio 流），前端再轮询发现 ended 后发 HTTP `play` 重开流、清环形、重挂 250 ms 灌数闸门——每首歌之间仍有数百毫秒死寂。
+- 现在由引擎自身完成跨曲交接（`NativeEngine.queue_next` + 单写者读线程接龙）：
+  - **同一输出流、同一环形、同一解码驱动**：读线程读到本曲 EOF 时认领预挂的下一首，直接把 B 的 PCM 接着喂进同一个 `_chunks`（原生解码进程内秒开，无 ffmpeg 冷启动；不支持格式回退 ffmpeg 仍同环接续）。
+  - **帧流原子边界标记**：标记与 B 的首个非空 PCM 块在 `_feed` 的同一把 `_cond` 锁里落位（`at = _fed_total`），`_pull_locked` 按标记分段取数——每段只过本曲的 ReplayGain / 下混预留 DSP，越过标记时在锁内原子切换曲目身份（`path` / `track_id` / `duration` / `_track_seq` 递增）并继续取下一首，回调不返回 `paComplete`、流不停、不重挂 priming。
+  - **滤波器状态连续跨曲**：EQ 二阶节、交叉馈电延时线与限幅器状态不在边界清零；限幅器延迟 D 帧只在整条流起点补偿一次、尾补零也只在最终 EOF 补一次。
+  - **短歌/快解码竞态的认领窗口**：进程内解码一首 2.5 s FLAC 只要几毫秒，环里还有数秒未播时读线程会在 EOF 后最多等待 0.35 s（且环内剩余未播 > 0.4 s 才等）让 `queue_next` 到达。
+  - **兜底与防护**：`crossfade_sec > 0`、变速 ≠ 1、独占输出格式/位深/抖动不一致、流未活动时 `queue_next` 如实返回 `fallback` 并走原 ended→play 路径；`expect_path` 拒绝乱序迟到的旧 `queue_next` 污染新曲预挂；手动 `play`/`stop`/`seek` 清理旧标记；下一首损坏/打不开时**本曲尾巴照常完整播完**再正常 ended。
+  - **两端控制面接入**：`web/app.js` 与 WinUI `PlayerService` 识别 `track_seq` 跳变后只同步曲目索引/歌名/封面/歌词/历史，**不重发 `play`**；支持 `one_loop` 单曲无缝循环与队列/模式变更自愈重挂。
+  - 真机实测（本机 WASAPI 共享 96 kHz，`SALTPLAYER_SILENCE=1` 静音验收）：A(2.5 s) 接 B(2.0 s) 全程总耗时 **4.496 s**（理论 4.500 s），交接时 `ended` 全程 False、`playing` 全程 True、underrun 增量 **0**。
+
+### ReplayGain 2.0 响度与真峰扫描（原生 Rust）
+
+- 新增 `native/salt-audio/src/loudness.rs`（FFI `salt_loudness_scan`）：
+  - ITU-R BS.1770-4 K 加权（预畸变双线性变换按实际采样率现算系数，与 libebur128 同式），400 ms 块 / 75% 重叠，绝对门 −70 LUFS + 相对门 −10 LU；环绕权重 1.41、LFE 权重 0；
+  - 4× 多相 Kaiser-sinc（48 抽头/相、连续滑窗 SIMD 点积）真峰测量，叠加原始样本幅值；
+  - 导出 100 ms 块加权功率序列供 Python 侧合并计算**精确整专辑响度**（非曲目增益简单平均）；全流式内存、ctypes 释放 GIL。
+- 对表 `ffmpeg ebur128=peak=true`：无损/重采样/多采样率/单声道/5.1 积分响度误差 **0.003–0.02 LU**，无损真峰误差 < 0.05 dB；4 worker 聚合吞吐约 **274× 实时**。
+- 新增 `sp/loudness.py` 后台任务管理器（有界提交队列、`RLock` 防自死锁、可取消、边扫边写库）：默认只扫缺增益曲目，`force=True` 全量重算；原生不支持的格式自动回退 ffmpeg `ebur128`（`downmix.measure`）。参考响度 −18 LUFS（ReplayGain 2.0）。
+- **只写数据库 `replaygain_track_gain/peak`、`replaygain_album_gain/peak` 列，不修改音频文件标签**；复用 `_replaygain_db` 的 preamp、正增益峰值上限与 ±24 dB 限幅。
+- 新接口：`GET /api/replaygain/scan`、`POST /api/replaygain/scan`（`ids`/`force`/`workers`）、`POST /api/replaygain/cancel`。首次分析完成若 ReplayGain 为 `off` 自动切到 `track`（界面提示可改）。WinUI ReplayGain 组新增「响度分析」行（进度 + 取消按钮），网页设置新增 ReplayGain 模式下拉与「分析响度」按钮（此前网页无 ReplayGain 开关）。
+
+### M3U / M3U8 歌单导入
+
+- 新增 `POST /api/playlists/import`：编码自动识别（UTF-8 BOM / UTF-16 BOM / UTF-8 / GB18030），支持 `#EXTINF`、相对路径按 `base_dir` 字符串还原、`file://` 解码、引号包裹路径，忽略 `#EXT-X-` 指令与远程 HLS 地址。
+- 匹配优先级：精确路径（Windows 大小写不敏感）→ 文件名（多候选按艺人/时长 ±3.5 s 收敛）→ `EXTINF` 艺人+标题+时长；同名且时长对不上宁可报未匹配；按 `playlist_items` 主键去重并报告重复数；重名自动加 `(2)`。
+- **安全边界**：只接收客户端上传的 `content` / `data_b64`（上限 8 MB），不接受服务端路径、**从不打开歌单里列出的文件**；WinUI 客户端读字节上传。
+- UI：WinUI 侧栏歌单标题旁新增导入按钮；网页侧栏歌单标题旁新增导入按钮，歌单右键菜单新增「从 m3u 文件导入歌单…」（浏览器端 UTF-8 fatal 失败后回退 GB18030 解码）。
+
+### 工程与杂项
+
+- 网页「音频引擎」下拉原生档文案更新为「Rust 解码/DSP → WASAPI」。
+- 修复 HTTP 超限请求体（> 4 MB）返回 413 时被 TCP RST 冲掉导致客户端收到 10053 连接中止的问题：发送 413 前限时排干已声明正文（上限 32 MB）并显式带 `Connection: close`（`test_api_hardening.py` 新增真实 HTTP 回归）。
+- 新增回归：`test_gapless_chain.py`（8 条）、`test_m3u_import.py`（5 条）、`test_loudness_scan.py`（Rust 对表 + 扫描入库与 `_replaygain_db` 生效）；`test_review_fixes.py` 静态检查目标更新到重构后的 `_read_one_track`。Rust 单测 18 条全过。
+
 ## [1.5.0] - 2026-12-31
 
 ### Rust 原生解码与重采样

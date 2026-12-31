@@ -496,6 +496,10 @@ fn mp4_boxes(buf: &[u8], start: usize, end: usize) -> Vec<(String, usize, usize)
     out
 }
 
+pub(crate) fn mp4_edit_pub(path: &str, src_rate: u32) -> Option<(u64, Option<u64>)> {
+    parse_mp4_edit(path, src_rate).map(|e| (e.start_skip, e.present_frames))
+}
+
 fn parse_mp4_edit(path: &str, src_rate: u32) -> Option<Mp4Edit> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = File::open(path).ok()?;

@@ -103,6 +103,20 @@ python -m unittest discover -s tests -p "test_api_hardening.py" -v
 - 接口边界：非对象 JSON 根→空请求；`/api/playback`/`/api/settings` 非对象 400；歌单/智能歌单名与歌词/曲库路径类型校验；越界 `track_id` 不写入播放快照。全量 POST 字段类型模糊测试（817 例）无 500。
 - 封面：EXIF orientation=6 的 800×400 封面派生为 120×240（摆正后再缩放）；alpha PNG 保持 PNG；小图不放大；坏图回退原图。
 
+## 1.6.0 无缝接龙、响度扫描与歌单导入回归
+
+```bash
+cargo test --release --manifest-path native/salt-audio/Cargo.toml
+python -m unittest discover -s tests -p "test_gapless_chain.py"
+python -m unittest discover -s tests -p "test_loudness_scan.py"
+python -m unittest discover -s tests -p "test_m3u_import.py"
+```
+
+- 无缝接龙：非整数块分块喂入、不规则块长拉取下输出与手拼参考**逐位相等**且中途无 `'eof'`；单次 6000 帧拉取内前 5000 帧用 A 增益、后 1000 帧切 B 增益；限幅器尾零只在最终 EOF 补一次（总长 = len(A)+len(B)+D）；真读线程接龙与独立解码拼接误差 < 2e-3；A 解码到 EOF 后 40 ms 才到的迟到 `queue_next` 仍能交棒；下一首不存在时本曲 24000 帧完整播完且 `_error` 不被污染；`expect_path` 不匹配的迟到请求不改引擎预挂。
+- 真机硬件验收（`SALTPLAYER_SILENCE=1` 静音、真实 WASAPI 共享 96 kHz）：A 2.5 s + B 2.0 s 总墙钟 4.496 s，交接前后 `ended` 未变真、`track_seq` 1→2、`underrun` 增量 0。
+- 响度扫描：Rust 测量与 `ffmpeg ebur128=peak=true` 在立体声/单声道/多采样率/粉噪/AAC 下对齐；端到端扫描给出随电平单调变化的增益（10 dB 电平差对应约 10 dB 增益差）与一致专辑增益，`_replaygain_db` 正确读取。
+- M3U：UTF-8/GB18030/UTF-16 编码与 BOM、相对路径/`file://`/`#EXTINF`、去重与重名自动加序号；导入接口不提供服务端任意文件读取。
+
 ## 验收纪律
 
 - 新行为先写失败测试，再实现。

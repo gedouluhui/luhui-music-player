@@ -9,6 +9,7 @@
 | DSP 块链 | `src/dsp.rs` | 下混余量 → 十段 RBJ 双二阶（DF2T）→ 等功率平衡 → 虚拟扬声器交叉馈电 → ReplayGain → 响度 AGC → 音量 → 跨块淡入 → 限幅/裁切 |
 | 真峰值限幅器 | `src/limiter.rs` | Catmull-Rom 4× 真峰、5 ms 前视、linked 声道、0.6 ms/120 ms 平滑、冷段落逐位直通、NaN/Inf 净化 |
 | 打包 / 抖动 | `src/pack.rs` | 16 位与 24-in-32 量化、ties-to-even、非对称边界、TPDF 抖动（`src/rng.rs` xoshiro256** 线程局部 RNG） |
+| 响度/真峰 | `src/loudness.rs` | BS.1770 K 加权与两级门控（-70 LUFS / -10 LU）、4× 多相 Kaiser-sinc 真峰、导出 100 ms 块功率供专辑合并 |
 
 **依赖**：DSP / 限幅 / 打包 / 重采样只用 `std`，无外部依赖；解码引入 `symphonia 0.5.5`
 （MPL-2.0）及其少量 MIT/Apache/BSD 传递依赖（见仓库 `THIRD_PARTY_NOTICES.md`）。
@@ -40,6 +41,7 @@ copy native\salt-audio\target\release\salt_audio.dll sp\bin\salt_audio.dll
 | `salt_pack_pcm_f64(src, samples, bits, container, dither, dst, cap)` | 整型容器打包 + TPDF 抖动 |
 | `salt_dec_open / read / info / last_error / free` | 进程内解码器（目标采样率/声道，float32 交织） |
 | `salt_probe_file(path, out)` | 文件头/首包流事实（采样率/声道/位深/时长） |
+| `salt_loudness_scan(path, out, blocks, cap)` | BS.1770 响度 + 4× 真峰 + 块功率序列（ReplayGain 扫描） |
 
 Python 侧封装在 `sp/audio_rs.py`，由 `sp/audioplay.py`（`_process_block`、`_decode`、`_reader_loop`）、
 `sp/limiter.py`、`sp/wasapi.py`、`sp/metadata.py` 调用。滤波器状态由 Python 引擎持有并经指针传入，

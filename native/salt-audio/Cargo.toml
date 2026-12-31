@@ -1,6 +1,6 @@
 [package]
 name = "salt-audio"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "LuHui Music real-time DSP core: 10-band EQ, true-peak limiter, dither and PCM packing"
 license = "GPL-3.0-only"

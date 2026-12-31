@@ -196,7 +196,7 @@ window.Salt = S;
      · 只有「正在播」才轮询 state（约 4.5 Hz），暂停/停止就停轮询 —— 不把闲置账单花回去；
      · 进度用「服务端上报位置 + 墙钟按倍速外推」补平滑（rAF 只负责画，秒数不靠 5 Hz 台阶）。
    ========================================================================== */
-S._nat = { duration: 0, playing: false, ended: true, mode: '', note: '', underruns: 0, ok: true, error: '', eq: null };
+S._nat = { duration: 0, playing: false, ended: true, mode: '', note: '', underruns: 0, ok: true, error: '', eq: null, trackSeq: 0, chainSent: false };
 S._natAnchor = 0;      // 服务端上次报的位置（源秒）
 S._natAnchorPerf = 0;  // 那一刻的墙钟（performance.now）
 S._natLoadedId = null; // 服务端当前真正载着哪首（决定 play 还是 resume）
@@ -311,7 +311,14 @@ async function nativeCtl(action, extra) {
      pause 之后那张表会被 _syncPollForState() 停掉，「暂停」这一句只能在这里说出口。
      只对服务端自己的回话（engine==='native'）渲染；track_mismatch 那种保护性空回也带 state，
      说引擎的真话没问题。 */
-  if (r && r.engine === 'native') { adoptEqEcho(r); renderNativeStatus(r); natErrorNotice(r); }
+  if (r && r.engine === 'native') {
+    adoptEqEcho(r); renderNativeStatus(r); natErrorNotice(r);
+    if (r.path) S._natPath = r.path;
+    if (!stale && typeof r.track_seq === 'number') S._nat.trackSeq = r.track_seq;
+    if (!stale && (action === 'play' || action === 'seek' || action === 'configure') && r.ok !== false) {
+      setTimeout(() => { try { _natQueueNext(); } catch (_) {} }, 80);
+    }
+  }
   consumeNatReshape();   // 起播途中改过的开流参数：这一趟落定后按新参数补开一次
   _syncPollForState();
   return r;
@@ -362,6 +369,17 @@ async function nativePollTick() {
      要重开解码，真机量到 0.5 s 以上），照抄会把刚拖到的锚点拽回去、进度条闪一下。
      丢掉的只是「位置/播放态」，下一拍照常接上；表的生死仍按当前状态重算。 */
   if (seq0 !== S._natSeq) { _syncPollForState(); return; }
+  if (st.path) S._natPath = st.path;
+  /* 引擎内真无缝接龙：服务端在同一输出流上已经从 A 交棒到 B（track_seq 递增、ended 始终为假）。
+     这里只把界面换到新曲目（歌名/封面/歌词/进度锚点/历史），绝不发 play——发了就又把流重开一遍。 */
+  if (typeof st.track_seq === 'number' && S._nat.trackSeq && st.track_seq !== S._nat.trackSeq) {
+    S._nat.trackSeq = st.track_seq;
+    S._nat.chainSent = false;
+    await _natAdoptEngineTrack(st);
+    _syncPollForState();
+    return;
+  }
+  if (!S._nat.trackSeq && typeof st.track_seq === 'number') S._nat.trackSeq = st.track_seq;
   S._nat.duration = (+st.duration) || S._nat.duration;
   const wasPlaying = S._nat.playing;
   S._nat.playing = !!st.playing; S._nat.ended = !!st.ended;
@@ -377,8 +395,36 @@ async function nativePollTick() {
      如果服务端其实没在播（play 响应形状不对、或被别的入口停了），这一拍就得把它停回去 ——
      否则 220ms 的轮询会在暂停状态下一直空转，闲置那笔账就是这么漏出去的。 */
   _syncPollForState();
+  S._natQT = (S._natQT || 0) + 1;
+  if (st.playing && S._natQT % 12 === 0) _natQueueNext();  // ~2.6s 自愈校准：队列改动/切播放模式后自动对齐
   // 播完：服务端把 ended 置真、playing 转假。这条边沿就是 chromium 档 audio 'ended' 事件的原生对应。
   if (wasPlaying && !st.playing && st.ended) { stopNativePoll(); nativeOnEnded(); }
+}
+async function _natAdoptEngineTrack(st) {
+  const seq0 = S._natSeq;
+  let t = S.queue.find(x => x.id === st.track_id) || null;
+  if (!t && st.track_id) {
+    try { const r = await api('track/' + st.track_id); t = r && r.track; } catch (e) { /* 下一拍再试 */ }
+  }
+  if (!t || !isNative() || seq0 !== S._natSeq) return;
+  const idx = S.queue.findIndex(x => x.id === t.id);
+  if (idx >= 0) {
+    if (S.qi >= 0 && idx !== S.qi) { S.playHist.push(S.qi); if (S.playHist.length > 80) S.playHist.shift(); }
+    S.qi = idx;
+  }
+  S._natLoadedId = t.id;
+  S._nat.duration = (+st.duration) || (+t.duration) || 0;
+  S._nat.ended = false;
+  S._nat.playing = !!st.playing;
+  _natAnchorFrom(st);
+  setTrack(t, true);
+  nudgeFrames();
+  api('play', { method: 'POST', body: { track_id: t.id } }).catch(() => {});
+  saveQueue();
+  loadLyric(t.id);
+  updateMediaSession();
+  if (S.playing !== !!st.playing) { S.playing = !!st.playing; syncPlayUI(); }
+  _natQueueNext();
 }
 /* 频谱只在「原生 + 正在播 + 画布可见」时随轮询顺带取一次（约 4.5 Hz），rAF 那侧只做插值绘制。 */
 async function _fetchNativeSpectrum() {
@@ -566,7 +612,7 @@ function nativeOnEnded() {
 async function nativeTeardown() {
   stopNativePoll();
   try { await api('native', { method: 'POST', body: { action: 'stop' } }); } catch (e) { /* 服务没了就随它 */ }
-  S._nat = { duration: 0, playing: false, ended: true, mode: '', note: '', underruns: 0, ok: true, error: '', eq: null };
+  S._nat = { duration: 0, playing: false, ended: true, mode: '', note: '', underruns: 0, ok: true, error: '', eq: null, trackSeq: 0, chainSent: false };
   S._natAnchor = 0; S._natAnchorPerf = 0; S._natLoadedId = null; S._natSpecRaw = null;
   S._natShape = ''; S._natReshapePending = false;
 }
@@ -2783,6 +2829,39 @@ function nextIdx(mode, qi, len, order, manual) {
   return i;
 }
 
+/* 引擎内无缝接龙：预看 next(false) 会选哪一首，但不改 S.qi / shuffleOrder / 播放历史。
+   one_loop 预挂本曲（单曲循环也无缝）；shuffle 走到本轮末尾要重排，那一棒交回普通 play 路径。 */
+function _natPeekNextTrack() {
+  if (!S.queue.length || !S.track) return null;
+  const mode = S.settings.play_mode;
+  if (mode === 'one_loop') return S.track;
+  if (mode === 'shuffle') {
+    const order = S.shuffleOrder;
+    if (!order || order.length !== S.queue.length) return null;
+    const at = order.indexOf(S.qi);
+    if (at < 0 || at >= order.length - 1) return null;
+    return S.queue[order[at + 1]] || null;
+  }
+  const i = nextIdx(mode, S.qi, S.queue.length, S.shuffleOrder, false);
+  if (i < 0 || i >= S.queue.length) return null;
+  return S.queue[i];
+}
+async function _natQueueNext() {
+  if (S._natQNextBusy) return;
+  if (!isNative()) return;
+  const enabled = !!S.track && S.settings.gapless !== false
+    && (+S.settings.crossfade_sec || 0) <= 0 && Math.abs((+S.settings.rate || 1) - 1) < 1e-6;
+  const nx = enabled ? _natPeekNextTrack() : null;
+  if (!nx && !S._nat.chainSent) return;   // 本来就没挂东西：不发空包
+  const body = { action: 'queue_next', track_id: nx ? nx.id : 0, expect_path: S._natPath || '' };
+  S._natQNextBusy = true;
+  try {
+    const r = await api('native', { method: 'POST', body });
+    if (r && r.ignored) return;            // 服务端说这份请求属于切歌前的旧歌：不覆盖状态位
+    S._nat.chainSent = !!(nx && r && r.ok);
+  } catch (e) { /* 后端忙/重启：下一拍校准再来 */ }
+  finally { S._natQNextBusy = false; }
+}
 function next(manual = true) {
   if (!S.queue.length) return;
   const mode = S.settings.play_mode;
@@ -3842,6 +3921,7 @@ function wireControls() {
   $('#libSource').onclick = librarySourceMenu;
   $('#btnQueueClear').onclick = () => clearQueue();
   $('#btnNewPlaylist').onclick = newPlaylist;
+  if ($('#btnImportPlaylist')) $('#btnImportPlaylist').onclick = importM3uDialog;
   $('#btnWelcomePick').onclick = pickFolder;
   $('#btnWelcomeManual').onclick = manualFolder;
   $('#btnWelcomeGo').onclick = manualFolder;
@@ -4289,6 +4369,78 @@ async function toggleFav(t) {
   if (S.view === 'favorites') renderView();
 }
 
+async function importM3uDialog() {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.m3u,.m3u8';
+  inp.style.display = 'none';
+  document.body.appendChild(inp);
+  inp.onchange = async () => {
+    const f = inp.files && inp.files[0];
+    inp.remove();
+    if (!f) return;
+    try {
+      const buf = await f.arrayBuffer();
+      let text = '';
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+      catch (_) { try { text = new TextDecoder('gb18030').decode(buf); } catch (__) { text = new TextDecoder('utf-8').decode(buf); } }
+      const r = await api('playlists/import', { method: 'POST', body: { content: text, name: f.name } });
+      if (!r || !r.ok) return toast('导入失败：' + ((r && r.error) || '未知原因'), 'err', 4000);
+      const pl = await api('playlists').catch(() => null);
+      if (pl && pl.items) { S.playlists = pl.items; renderSidebar(); }
+      toast(`已导入「${r.name}」：${r.matched} 首` + (r.unmatched ? `，${r.unmatched} 首未在曲库中找到` : ''), 'ok', 3600);
+      location.hash = `#/playlist/${r.id}`;
+    } catch (e) {
+      toast('导入失败：' + (e && e.message ? e.message : e), 'err');
+    }
+  };
+  inp.click();
+}
+
+async function startWebRgScan() {
+  const stEl = $('#rgScanStatus');
+  const btn = $('#btnRgScan');
+  try {
+    const r = await api('replaygain/scan', { method: 'POST', body: { force: false, workers: 4 } });
+    if (!r || !r.ok) {
+      toast((r && r.error) || '响度扫描未能启动', 'err');
+      if (r && r.running) pollWebRgScan();
+      return;
+    }
+    if (btn) { btn.disabled = true; btn.textContent = '分析中…'; }
+    pollWebRgScan();
+  } catch (e) { toast('响度扫描启动失败：' + e.message, 'err'); if (stEl) stEl.textContent = '启动失败'; }
+}
+let _rgPollTimer = 0;
+async function pollWebRgScan() {
+  clearTimeout(_rgPollTimer);
+  try {
+    const st = await api('replaygain/scan');
+    const stEl = $('#rgScanStatus');
+    const btn = $('#btnRgScan');
+    if (st && st.running) {
+      if (stEl) stEl.textContent = `正在分析：${st.done}/${st.total} 首${st.current ? ' · ' + st.current : ''}`;
+      if (btn) { btn.disabled = true; btn.textContent = '分析中…'; }
+      _rgPollTimer = setTimeout(pollWebRgScan, 1000);
+      return;
+    }
+    if (btn) { btn.disabled = false; btn.textContent = '分析响度'; }
+    if (st && stEl) {
+      stEl.textContent = st.cancelled ? `已取消（完成 ${st.done} 首）` : `完成：写入 ${st.done} 首（失败 ${st.failed || 0}）`;
+      if (!st.cancelled && st.done > 0 && (!S.settings.replaygain_mode || S.settings.replaygain_mode === 'off')) {
+        S.settings.replaygain_mode = 'track';
+        const sel = $('#setRgMode');
+        if (sel) sel.value = 'track';
+        saveSettings({ replaygain_mode: 'track' });
+        if (isNative()) nativeCtl('configure');
+        toast('响度分析完成，已自动开启 ReplayGain（曲轨）', 'ok', 3200);
+      } else if (st.done > 0 && isNative()) {
+        nativeCtl('configure');
+      }
+    }
+  } catch (_) { }
+}
+
 async function newPlaylist() {
   const name = await promptDialog({ title: '新建歌单', placeholder: '歌单名称', value: '' });
   if (!name) return;
@@ -4327,6 +4479,7 @@ function playlistMenu(ev, p, idx) {
         } catch (e) { return toast('重命名失败：' + e.message, 'err'); }
         await reload(); renderView();
       } },
+    { label: '从 m3u 文件导入歌单…', icon: '⇪', fn: () => importM3uDialog() },
     { label: '导出为 m3u 文件', icon: '⇩', fn: async () => {
         // 服务端写成 UTF-8+BOM 的 .m3u8（不带 BOM 时部分播放器按本地代码页读，中文曲名乱码），
         // 落到 App 自己的导出目录；这里只负责把路径端出来 + 给一个「在文件夹中显示」。
@@ -4948,13 +5101,21 @@ async function viewSettings(v) {
       <div class="set-row"><label>播放引擎</label>
         <select id="setEngine">
           <option value="chromium" ${S.settings.audio_engine !== 'native' ? 'selected' : ''}>浏览器内核（默认）</option>
-          <option value="native" ${S.settings.audio_engine === 'native' ? 'selected' : ''}>原生（ffmpeg 浮点解码 → WASAPI）</option>
+          <option value="native" ${S.settings.audio_engine === 'native' ? 'selected' : ''}>原生（Rust 解码/DSP → WASAPI）</option>
         </select></div>
       <div class="set-row"><div><label>输出设备</label><div class="note">原生引擎下生效；「系统默认」即跟随默认 WASAPI 输出设备</div></div>
         <select id="setDevice"><option value="">加载中…</option></select></div>
       <div class="set-row"><div><label>目标采样率</label><div class="note">只在「独占输出」档生效；共享输出固定用设备混音率（WASAPI 共享不做重采样，选别的率会开不出声）。「跟随设备默认」= 独占也按设备混音率协商。</div></div>
         <select id="setTargetRate">${[[0, '跟随设备默认'], [44100, '44.1 kHz'], [48000, '48 kHz'], [96000, '96 kHz'], [192000, '192 kHz']]
           .map(([hz, nm]) => `<option value="${hz}" ${(+(S.settings.audio_target_rate) || 0) === hz ? 'selected' : ''}>${nm}</option>`).join('')}</select></div>
+      <div class="set-row"><div><label>ReplayGain 响度均衡</label><div class="note">按曲轨或专辑标签增益拉平音量；没有标签的歌先点「分析响度」（进程内测量，不改原文件）</div></div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+          <select id="setRgMode">
+            ${[['off', '关闭'], ['track', '按曲轨'], ['album', '按专辑']].map(([v, n]) => `<option value="${v}" ${(S.settings.replaygain_mode || 'off') === v ? 'selected' : ''}>${n}</option>`).join('')}
+          </select>
+          <button class="btn" id="btnRgScan" type="button">分析响度</button>
+        </div></div>
+      <div class="set-row" id="rgScanStatusRow" style="display:none"><div class="note" id="rgScanStatus" style="width:100%"></div></div>
       <div class="set-row"><div><label>声像（左右平衡）</label><div class="note">原生引擎下生效；−1 全左 / +1 全右，等功率声像</div></div>
         <div style="display:flex;align-items:center;gap:10px"><input type="range" id="setBalance" min="-1" max="1" step="0.05" value="${clamp(+S.settings.audio_balance || 0, -1, 1)}" style="width:150px"><span class="time" id="setBalanceV">${clamp(+S.settings.audio_balance || 0, -1, 1).toFixed(2)}</span></div></div>
       <div class="set-row"><div><label>响度均衡</label><div class="note">原生引擎下生效；把峰值软归一到约 −0.4 dBFS，忽大忽小的音量更稳</div></div>
@@ -5316,6 +5477,12 @@ async function viewSettings(v) {
     nativeRestartIfPlaying();
     renderNativeStatus();
   };
+  if ($('#setRgMode')) $('#setRgMode').onchange = e => {
+    S.settings.replaygain_mode = e.target.value;
+    saveSettings({ replaygain_mode: S.settings.replaygain_mode });
+    if (isNative()) nativeCtl('configure');
+  };
+  if ($('#btnRgScan')) $('#btnRgScan').onclick = () => startWebRgScan();
   $('#setBalance').oninput = e => {
     const x = clamp(+e.target.value || 0, -1, 1);
     $('#setBalanceV').textContent = x.toFixed(2);
