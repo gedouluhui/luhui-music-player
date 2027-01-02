@@ -50,6 +50,22 @@ class TestInstallerScript(unittest.TestCase):
         self.assertIn('panic = "unwind"', cargo)
         self.assertNotIn('panic = "abort"', cargo)
 
+    def test_inno6_standard_syntax_and_bundled_chinese_language(self):
+        # StrSplit 不是 ISPP 内建函数（ISCC 6.7.4 实测报 Undeclared identifier: StrSplit）
+        self.assertNotIn("StrSplit", self.iss)
+        self.assertIn("packaging\\lang\\ChineseSimplified.isl", self.iss)
+        self.assertIn("compiler:Default.isl", self.iss)
+        isl = ROOT / "packaging/lang/ChineseSimplified.isl"
+        self.assertTrue(isl.is_file())
+        raw = isl.read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "Inno UTF-8 .isl 必须带 BOM")
+        text = raw.decode("utf-8-sig")
+        self.assertIn("[LangOptions]", text)
+        self.assertIn("LanguageID=$0804", text)
+        # 每个音频/播放列表扩展名都在 Capabilities\FileAssociations 里显式登记
+        for ext in (".flac", ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".ape", ".cue", ".m3u", ".m3u8"):
+            self.assertIn(f'ValueName: "{ext}"; ValueData:', self.iss)
+
     def test_files_section_has_no_duplicate_targets(self):
         # 便携目录内已含 LICENSE/SOURCE.txt/licenses/，再单独从 RepoRoot 声明同目标会让 ISCC 报重复目标
         files_block = self.iss.split("[Files]")[1].split("[Icons]")[0]

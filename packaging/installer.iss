@@ -50,7 +50,11 @@ RestartApplications=no
 ChangesAssociations=yes
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#if FileExists(RepoRoot + "\packaging\lang\ChineseSimplified.isl")
+Name: "chinesesimplified"; MessagesFile: "{#RepoRoot}\packaging\lang\ChineseSimplified.isl"
+#else
+Name: "english"; MessagesFile: "compiler:Default.isl"
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："
@@ -94,13 +98,37 @@ Root: HKCU; Subkey: "Software\Classes\LuHuiMusic.Playlist\DefaultIcon"; ValueTyp
 Root: HKCU; Subkey: "Software\Classes\LuHuiMusic.Playlist\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Flags: uninsdeletekey
 
 ; 各扩展名在 OpenWithProgids 登记「打开方式」，Capabilities\FileAssociations 供默认应用面板展示
-#define AudioExtList StrSplit(".flac,.mp3,.wav,.m4a,.aac,.ogg,.opus,.ape,.alac,.wv,.aiff,.aif,.dsf,.dff", ",")
-#for { idx=0; idx < GetArrayLength(AudioExtList); idx++ } {
-Root: HKCU; Subkey: "Software\Classes\{#AudioExtList[idx]}\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: "{#AudioExtList[idx]}"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
-#endfor
-#define ListExtList StrSplit(".cue,.m3u,.m3u8", ",")
-#for { idx=0; idx < GetArrayLength(ListExtList); idx++ } {
-Root: HKCU; Subkey: "Software\Classes\{#ListExtList[idx]}\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Playlist"; ValueData: ""; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: "{#ListExtList[idx]}"; ValueData: "LuHuiMusic.Playlist"; Flags: uninsdeletevalue
-#endfor
+Root: HKCU; Subkey: "Software\Classes\.flac\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".flac"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.mp3\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mp3"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.wav\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".wav"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.m4a\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m4a"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.aac\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".aac"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.ogg\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ogg"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.opus\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".opus"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.ape\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".ape"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.alac\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".alac"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.wv\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".wv"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.aiff\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".aiff"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.aif\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".aif"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.dsf\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".dsf"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.dff\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Audio"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".dff"; ValueData: "LuHuiMusic.Audio"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.cue\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Playlist"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".cue"; ValueData: "LuHuiMusic.Playlist"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.m3u\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Playlist"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u"; ValueData: "LuHuiMusic.Playlist"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.m3u8\OpenWithProgids"; ValueType: string; ValueName: "LuHuiMusic.Playlist"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u8"; ValueData: "LuHuiMusic.Playlist"; Flags: uninsdeletevalue
